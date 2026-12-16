@@ -36,6 +36,7 @@ features that need kTLS, such as NFS or NVMe/TCP over TLS, fail instead.
   and RHEL 8 and later have it. Elsewhere it takes `lsm=...,bpf` on the kernel command
   line.
 - Kernel BTF (`/sys/kernel/btf/vmlinux`), and bpffs mounted at `/sys/fs/bpf`.
+- Nodes on amd64 or arm64.
 - To name pods in the log: cgroup v2, and the kubelet's log directories
   (`/var/log/pods`, `/var/log/containers`). Without them, the block works the same, and
   the log shows cgroup IDs instead.
@@ -133,16 +134,33 @@ loader can log them, it logs how many it missed.
 
 ## Build
 
-CI builds the image for every push and pull request, and publishes it to
-`ghcr.io/kimsondrup/dirtywrap-mitigation` from `main` (as `:main` and `:sha-<commit>`)
-and from tags (as `:<tag>`). To build by hand:
+CI builds the image for linux/amd64 and linux/arm64 on every push and pull request.
+Pushes publish it to `ghcr.io/kimsondrup/dirtywrap-mitigation`: from `main` as `:main`
+and `:sha-<commit>`, and from version tags such as `1.2.3` as `:1.2.3`. To build by hand:
 
 ```sh
 docker build -t dirtywrap .
+docker buildx build --platform linux/amd64,linux/arm64 .
 ```
 
-Without Docker: Rust stable and nightly (with `rust-src`), and
-[bpf-linker](https://github.com/aya-rs/bpf-linker#installation), then `cargo build --release`.
+The Dockerfile pins the Rust toolchains, including the dated nightly that compiles the
+eBPF program, and checks bpf-linker's checksum. Without Docker: Rust stable and nightly
+(with `rust-src`), and [bpf-linker](https://github.com/aya-rs/bpf-linker#installation),
+then `cargo build --release`.
+
+### Verify an image
+
+CI signs each published image with [cosign](https://github.com/sigstore/cosign), keyless:
+the signature is tied to this repository's workflow and recorded in Sigstore's public
+transparency log. To check that a release was built here, with cosign 3:
+
+```sh
+cosign verify ghcr.io/kimsondrup/dirtywrap-mitigation:<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/kimsondrup/dirtywrap-mitigation/\.github/workflows/image\.yml@refs/tags/[0-9]+\.[0-9]+\.[0-9]+$'
+```
+
+For an image from `main`, use `@refs/heads/main$` at the end of the identity instead.
 
 ## Tested
 

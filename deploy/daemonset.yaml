@@ -2,7 +2,7 @@
 # tls module and the Mellanox driver (Accelerated Networking) that depends on it.
 # Stopgap until the nodes run a fixed kernel.
 # Source: https://github.com/kimsondrup/dirtywrap-mitigation
-# CI publishes the image for every tag.
+# CI publishes the image, for amd64 and arm64, for every tag.
 #
 # Needs "bpf" in the node's active LSMs (/sys/kernel/security/lsm), as on AKS Ubuntu
 # 24.04 nodes and RHEL 8 or later. Elsewhere the pod logs "NOT protected" and stays
@@ -61,7 +61,6 @@ spec:
       priorityClassName: system-node-critical
       nodeSelector:
         kubernetes.io/os: linux
-        kubernetes.io/arch: amd64
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:

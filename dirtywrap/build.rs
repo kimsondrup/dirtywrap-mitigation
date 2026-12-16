@@ -25,5 +25,9 @@ fn main() -> anyhow::Result<()> {
             .as_str(),
         ..Default::default()
     };
-    aya_build::build_ebpf([ebpf_package], Toolchain::default())
+    // The Dockerfile pins a dated nightly; by default, the latest one.
+    println!("cargo:rerun-if-env-changed=EBPF_TOOLCHAIN");
+    let toolchain = std::env::var("EBPF_TOOLCHAIN").ok();
+    let toolchain = toolchain.as_deref().map_or(Toolchain::Nightly, Toolchain::Custom);
+    aya_build::build_ebpf([ebpf_package], toolchain)
 }
