@@ -1,61 +1,135 @@
 # dirtywrap-mitigation
 
 A stopgap for [CVE-2026-145930 "Dirty Wrap"](https://www.cve.org/CVERecord?id=CVE-2026-145930),
-which lets any local user, or any container, become root on the host through the kernel's
-TLS module (kTLS). It blocks kTLS with an eBPF program until the nodes run a fixed kernel
-(6.1.195, 6.6.165, 6.12.122, 6.18.68, 7.3.9, 7.4-rc6, or a distro backport).
+which lets any local user, or any container, become root through the kernel's TLS
+module (kTLS). It blocks kTLS on Kubernetes nodes with an eBPF program until they run a
+fixed kernel (6.1.195, 6.6.165, 6.12.122, 6.18.68, 7.3.9, 7.4-rc6, or a distro backport).
+
+Not on Kubernetes? [dirtywrap-guard](https://github.com/mattmix/dirtywrap-guard) applies
+the same kind of block to a single host as a systemd service.
 
 ## How it works
 
 The bug is only reachable on a socket that has the `tls` upper layer protocol (ULP)
-attached, and `setsockopt(SOL_TCP, TCP_ULP, ...)` is the only way to attach one. An eBPF
-program on the `socket_setsockopt` LSM hook refuses that call on the whole node, whichever
-way it is made: 64-bit or 32-bit system call, or io_uring.
+attached and keys installed:
+
+```c
+setsockopt(fd, SOL_TCP, TCP_ULP, "tls")        // attach the ULP
+setsockopt(fd, SOL_TLS, TLS_TX or TLS_RX, ...)  // install keys
+```
+
+An eBPF program on the `socket_setsockopt` LSM hook refuses both calls for every process
+on the node, in a container or not, whichever way they are made: 64-bit or 32-bit system
+call, or io_uring. Refusing the first is enough; refusing the second also covers a socket
+that had the ULP attached before the block was loaded.
 
 Unlike unloading the `tls` module, this needs no reboot and keeps the drivers that
 depend on `tls`, such as the Mellanox driver behind Azure Accelerated Networking.
 
-Programs that try kTLS fall back to ordinary userspace TLS. Kernel features that need
-kTLS, such as NFS or NVMe/TCP over TLS, fail instead.
+OpenSSL and GnuTLS, when set up to use kTLS, fall back to ordinary userspace TLS; most
+other TLS libraries, such as those of Go, Java and Node.js, never use kTLS. Kernel
+features that need kTLS, such as NFS or NVMe/TCP over TLS, fail instead.
 
 ## Requirements
 
 - `bpf` among the active LSMs: `cat /sys/kernel/security/lsm`. AKS Ubuntu 24.04 nodes
-  have it. Elsewhere it takes `lsm=...,bpf` on the kernel command line.
-- Kernel BTF (`/sys/kernel/btf/vmlinux`) and cgroup v2.
+  and RHEL 8 and later have it. Elsewhere it takes `lsm=...,bpf` on the kernel command
+  line.
+- Kernel BTF (`/sys/kernel/btf/vmlinux`), and bpffs mounted at `/sys/fs/bpf`.
+- To name pods in the log: cgroup v2, and the kubelet's log directories
+  (`/var/log/pods`, `/var/log/containers`). Without them, the block works the same, and
+  the log shows cgroup IDs instead.
 
 A cgroup `setsockopt` program would not need `bpf` in the LSMs, but the kernel skips those
 programs for 32-bit callers, so it does not protect a node that runs 32-bit programs.
 
-## Layout
+## Deploy
 
-| Path | What |
-|---|---|
-| `dirtywrap-ebpf/` | The kernel program: refuses `TCP_ULP`, counts refusals, sends an event for each |
-| `dirtywrap/` | The loader, which embeds the kernel program |
-| `dirtywrap-common/` | The event layout both sides share |
-| `deploy/daemonset.yaml` | Runs the loader on every node |
+```sh
+kubectl apply -f deploy/daemonset.yaml
+kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o wide
+kubectl -n kube-system logs -l app=dirtywrap-ebpf --prefix --tail=-1
+```
+
+A pod is Ready only when the block is active on its node.
+
+To find kTLS users before blocking them, start in audit mode: set the container's args to
+`["run", "--audit"]` and the readiness probe's command to
+`["/dirtywrap", "status", "--audit"]`. Requests are then logged but allowed, so the nodes
+are **not protected**, though the pods are Ready.
+
+## Limits
+
+- **Until the pod has started, the node is unprotected:** after a reboot, and on a new
+  node, workloads can start before the block is installed. kTLS sockets set up in that
+  window keep working; the pod logs a `WARNING` when it finds any. To close the window,
+  give new nodes a taint that is removed once this pod is Ready.
+- **Every `TCP_ULP` request is refused,** not only `tls`, as the hook does not see the
+  ULP's name. That also stops other ULPs, such as `espintcp` (IPsec over TCP) and `smc`.
+- **Root on the node can remove the block,** as it can any other protection. It stops
+  unprivileged users and containers that are not privileged.
+
+## Remove
+
+Once the nodes run a fixed kernel, remove the block from each node, then delete the
+DaemonSet. `unload` also stops the pod from installing the block again if it restarts.
+
+```sh
+for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
+  kubectl -n kube-system exec "$p" -- /dirtywrap unload
+done
+kubectl delete -f deploy/daemonset.yaml
+```
+
+Deleting the DaemonSet alone leaves the block in place until each node reboots. Before
+going back to version 0.1.0, remove the block this way.
 
 ## The loader
 
 ```
-dirtywrap run      load the block (or reuse a pinned one), self-test, then log refusals
-dirtywrap status   exit 0 only if the block is pinned and verified (readiness probe)
-dirtywrap unload   remove the block
+dirtywrap run [--audit]     install the block, self-test, report past kTLS use, then
+                            log kTLS requests. --audit logs them without refusing them.
+dirtywrap status [--audit]  exit 0 only if the block is installed, verified, and in the
+                            given mode (for the readiness probe)
+dirtywrap scan              report the network namespaces that have used kTLS
+dirtywrap unload            remove the block, and keep `run` from installing it again in
+                            this container
 ```
 
 The block is pinned in `/sys/fs/bpf/dirtywrap` and stays when the loader or its pod
-stops, until `unload` or a reboot. A new version replaces a pinned one only after
-`unload`. The self-test asks for a made-up ULP, so it never loads or uses `tls`.
+stops, until `unload` or a reboot. A new loader, such as a new version of the pod,
+attaches its own copy before it removes the pinned one, so there is no gap.
 
-Each refusal is logged with its process and cgroup, which names the pod and container:
+The self-test makes a request the kernel would reject anyway (`TCP_ULP` with an empty
+name), so it never loads or uses `tls`.
+
+### Log
+
+At start, the loader reports which network namespaces on the node have used kTLS, from
+the counters the kernel keeps for each (`/proc/<pid>/net/tls_stat`): the host's, which
+the node's own processes and `hostNetwork` pods share, and every other one, such as each
+pod's. Then it logs each request with the pod and container that made it, or for a
+process outside a pod, its cgroup, such as a systemd service. After that, it logs at most
+one line a minute per container or cgroup:
 
 ```
-BLOCKED kTLS attempt: pid=14307 uid=0 comm=t32 cgroup=/kubepods.slice/.../cri-containerd-<id>.scope
+dirtywrap 0.2.0, kernel 6.8.0-1074-azure
+RESULT: protected: kTLS requests are refused for every process on this node
+Past kTLS use on this node: none (checked the host's and 20 other network namespaces)
+Logging kTLS requests; repeats from one container are summed up at most once a minute
+BLOCKED  pod=default/poc container=poc  process=python3 pid=15738 uid=65534 option=TCP_ULP
+BLOCKED  pod=default/poc container=poc  12 more requests in the last minute
+BLOCKED  host cgroup=/system.slice/nginx.service  process=nginx pid=812 uid=0 option=TCP_ULP
 ```
 
-A container that exits within milliseconds of its attempt may be gone before the loader
-looks it up, and is logged by cgroup ID only.
+The pod's namespace and name, and the container's name, come from the kubelet's log file
+names, as log collectors such as Fluent Bit get them, so the loader needs no access to
+the Kubernetes API. Where those are missing, it logs the pod UID and container ID from
+the cgroup instead.
+
+A container that exits within milliseconds of its request may be gone before the loader
+looks it up; it is then logged by cgroup ID only. If requests come faster than the
+loader can log them, it logs how many it missed.
 
 ## Build
 
@@ -72,11 +146,20 @@ Without Docker: Rust stable and nightly (with `rust-src`), and
 
 ## Tested
 
-On Ubuntu 24.04 (kernel 6.8, `bpf` LSM enabled), with the public proof of concept:
-root from an unprivileged user without the block, `Operation not permitted` with it.
-Every `TCP_ULP` path was refused for root, an unprivileged user and containers, 64-bit,
-32-bit and io_uring. OpenSSL 3.5 and GnuTLS 3.8 with kTLS enabled fell back to
-userspace TLS. Overhead is about 0.1 µs per `setsockopt` call.
+- **Ubuntu 24.04 (kernel 6.8, `bpf` LSM enabled), with the public proof of concept:**
+  root from an unprivileged user without the block, `Operation not permitted` with it.
+  `TCP_ULP` was refused for root, an unprivileged user and containers, from 64-bit and
+  32-bit programs and through io_uring. `SOL_TLS` was refused on a socket that had the
+  ULP attached before the block was loaded. OpenSSL 3.5 and GnuTLS 3.8 with kTLS enabled
+  fell back to userspace TLS. Replacing the block let none of 600 requests through.
+  Overhead is about 0.1 µs per `setsockopt` call.
+- **AKS, Ubuntu 24.04 node image 202612.02.0 (kernel 6.8.0-1074-azure):** the proof of
+  concept, run as an unprivileged user in a pod, got root in that pod without the block
+  and was refused with it. The node's Mellanox network driver, which depends on `tls`,
+  stayed loaded, so Accelerated Networking kept working; unloading `tls` instead would
+  mean unloading that driver too, and slower networking.
+- **Rocky Linux 8.10 (kernel 4.18.0-553):** `bpf` is among its LSMs by default. The
+  block, its replacement, logging and `unload` worked as on Ubuntu.
 
 ## License
 
@@ -86,3 +169,6 @@ the GNU General Public License, version 2 ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), 
 option. The kernel only loads LSM programs that declare a GPL-compatible license.
 
 Everything else is under the MIT license.
+
+Unless you state otherwise, contributions you submit are licensed on the same terms as
+the files they change.

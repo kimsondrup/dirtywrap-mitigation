@@ -5,19 +5,33 @@
 # CI publishes the image for every tag.
 #
 # Needs "bpf" in the node's active LSMs (/sys/kernel/security/lsm), as on AKS Ubuntu
-# 24.04 nodes. Elsewhere the pod logs "NOT protected" and stays NotReady.
+# 24.04 nodes and RHEL 8 or later. Elsewhere the pod logs "NOT protected" and stays
+# NotReady. Runs in kube-system, which Pod Security Admission usually exempts; in
+# another namespace, that namespace has to allow privileged pods.
 #
-# A pod is Ready only when its node is protected:
+# A node is unprotected from boot until its pod has installed the block. The pod logs a
+# WARNING if kTLS sockets set up before that are still open.
+#
+# A pod is Ready only when the block is active on its node:
 #   kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o wide
 #   kubectl -n kube-system logs -l app=dirtywrap-ebpf --prefix --tail=-1
-# Every refused attempt is logged with its process and cgroup, which names the pod
-# (kubepods-...-pod<UID>.slice) and container (cri-containerd-<ID>.scope). Nothing on
-# these nodes uses kTLS, so any line other than the self-test is worth a look.
+# At start, each pod logs which pods have used kTLS so far. Then it logs each kTLS
+# request, with the pod, namespace and container that made it. Nothing on most nodes
+# uses kTLS, so any such line is worth a look.
+#
+# To find kTLS users before blocking them, use audit mode: set args to
+# ["run", "--audit"] and the probe's command to ["/dirtywrap", "status", "--audit"].
+# Requests are then logged but allowed: the nodes are NOT protected, though the pods
+# are Ready.
 #
 # The block is pinned in the host's /sys/fs/bpf and stays when the pod or DaemonSet is
-# deleted, until the node reboots. To remove it, before deleting the DaemonSet:
+# deleted, until the node reboots. A new pod replaces it without a gap. To remove it,
+# once the nodes run a fixed kernel (unload also stops the pod from installing the block
+# again if it restarts):
 #   for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
 #     kubectl -n kube-system exec "$p" -- /dirtywrap unload; done
+#   kubectl delete -f daemonset.yaml
+# To go back to version 0.1.0, remove the block this way first.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -30,32 +44,55 @@ spec:
   selector:
     matchLabels:
       app: dirtywrap-ebpf
+  # The block stays in place while a node's pod is replaced, so many can be replaced
+  # at once, and a node where the pod cannot become Ready does not hold up the rest.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 10%
   template:
     metadata:
       labels:
         app: dirtywrap-ebpf
     spec:
-      # Host PIDs, so the log's pid is the one seen on the node.
+      # Host PIDs, so the log's pid is the one seen on the node, and so the start-up
+      # check can read every pod's kTLS counters.
       hostPID: true
       priorityClassName: system-node-critical
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.io/arch: amd64
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  # Virtual nodes (such as AKS virtual nodes on Azure Container
+                  # Instances) have no kernel of their own to protect.
+                  - key: type
+                    operator: NotIn
+                    values: [virtual-kubelet]
       tolerations:
         - operator: Exists
       containers:
         - name: block
-          image: ghcr.io/kimsondrup/dirtywrap-mitigation:0.1.0
+          image: ghcr.io/kimsondrup/dirtywrap-mitigation:0.2.0
           args: ["run"]
           env:
             - name: CGROUP_ROOT
               value: /host/cgroup
+            - name: POD_LOGS
+              value: /host/pod-logs
+            - name: CONTAINER_LOGS
+              value: /host/container-logs
           readinessProbe:
             exec:
               command: ["/dirtywrap", "status"]
             initialDelaySeconds: 2
             periodSeconds: 30
             timeoutSeconds: 5
+            # NotReady on the first failure: an unloaded block leaves the node exposed.
+            failureThreshold: 1
           resources:
             requests:
               cpu: 5m
@@ -68,8 +105,16 @@ spec:
           volumeMounts:
             - name: bpffs
               mountPath: /sys/fs/bpf
+            # Read-only, to name the pod of a request: the cgroup gives its pod UID and
+            # container ID, and the kubelet's log file names give their names.
             - name: cgroup
               mountPath: /host/cgroup
+              readOnly: true
+            - name: pod-logs
+              mountPath: /host/pod-logs
+              readOnly: true
+            - name: container-logs
+              mountPath: /host/container-logs
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -82,6 +127,16 @@ spec:
           hostPath:
             path: /sys/fs/cgroup
             type: Directory
+        # Only used for names in the log: created if missing, so that they never
+        # keep the block from loading.
+        - name: pod-logs
+          hostPath:
+            path: /var/log/pods
+            type: DirectoryOrCreate
+        - name: container-logs
+          hostPath:
+            path: /var/log/containers
+            type: DirectoryOrCreate
         - name: tmp
           emptyDir:
             medium: Memory

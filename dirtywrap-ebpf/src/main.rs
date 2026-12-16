@@ -2,62 +2,83 @@
 #![no_std]
 #![no_main]
 
-//! Dirty Wrap (CVE-2026-145930) stopgap: refuse setsockopt(SOL_TCP, TCP_ULP).
+//! Dirty Wrap (CVE-2026-145930) stopgap: refuse the setsockopt calls that set
+//! up kTLS on a socket.
 //!
 //! The vulnerable kTLS code only runs on a socket that has the "tls" upper
-//! layer protocol (ULP) attached, and setsockopt(TCP_ULP) is the only way to
-//! attach one, whether through the system call (64- or 32-bit) or io_uring.
-//! All of them pass this LSM hook. Programs that try kTLS, such as OpenSSL,
-//! fall back to ordinary userspace TLS when it fails.
+//! layer protocol (ULP) attached and keys installed:
+//!   setsockopt(fd, SOL_TCP, TCP_ULP, "tls")       attach the ULP
+//!   setsockopt(fd, SOL_TLS, TLS_TX or TLS_RX, ..)  install keys
+//! Every way to make these calls passes this LSM hook: the system call (64- or
+//! 32-bit) and io_uring. Refusing the first is enough; refusing the second
+//! also covers sockets that had the ULP attached before this program loaded.
+//! Programs that try kTLS, such as OpenSSL, fall back to userspace TLS.
 //!
-//! Needs "bpf" in the active LSMs (/sys/kernel/security/lsm).
+//! In audit mode the calls are reported but allowed, to find kTLS users before
+//! blocking them. Needs "bpf" in the active LSMs (/sys/kernel/security/lsm).
+//!
+//! The kernel only loads LSM programs that declare a GPL-compatible license,
+//! hence this crate's dual license and the LICENSE string below.
 
 use aya_ebpf::{
+    EbpfContext,
     helpers::bpf_get_current_cgroup_id,
     macros::{lsm, map},
-    maps::{PerCpuArray, RingBuf},
+    maps::{Array, PerCpuArray, RingBuf},
     programs::LsmContext,
-    EbpfContext,
 };
-use dirtywrap_common::Blocked;
+use dirtywrap_common::{
+    Attempt, COUNT_REQUESTS, COUNT_UNLOGGED, MODE_AUDIT, SOL_TCP, SOL_TLS, TCP_ULP,
+};
 
-const SOL_TCP: i32 = 6;
-const TCP_ULP: i32 = 31;
 const EPERM: i32 = 1;
 
-/// Refused attempts since the program was loaded, per CPU.
+/// MODE_ENFORCE (the default, 0) or MODE_AUDIT, set by the loader.
 #[map]
-static BLOCKED: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+static MODE: Array<u32> = Array::with_max_entries(1, 0);
 
-/// One record per refused attempt, for the loader to log.
+/// Per CPU, since the program was loaded: kTLS setup requests seen
+/// (COUNT_REQUESTS), and those not logged as EVENTS was full (COUNT_UNLOGGED).
 #[map]
-static EVENTS: RingBuf = RingBuf::with_byte_size(64 * 1024, 0);
+static ATTEMPTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(2, 0);
+
+/// One record per request, for the loader to log: room for about 6500.
+#[map]
+static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+
+fn count(index: u32) {
+    if let Some(count) = ATTEMPTS.get_ptr_mut(index) {
+        unsafe { *count += 1 };
+    }
+}
 
 #[lsm(hook = "socket_setsockopt")]
 pub fn socket_setsockopt(ctx: LsmContext) -> i32 {
-    // The hook's arguments (struct socket *sock, int level, int optname),
-    // then the verdict of the LSM programs that ran before this one.
-    let (level, optname, ret): (i32, i32, i32) = (ctx.arg(1), ctx.arg(2), ctx.arg(3));
-    if ret != 0 {
-        return ret;
-    }
-    if level != SOL_TCP || optname != TCP_ULP {
+    // The hook's arguments are (struct socket *sock, int level, int optname).
+    // The verdict of earlier LSM programs follows them, but it is always 0
+    // here, as a refusal skips the programs after it; on kernels with an early
+    // backport of BPF LSM (RHEL 8) it is not set at all, so it is not read.
+    let (level, optname): (i32, i32) = (ctx.arg(1), ctx.arg(2));
+    if !(level == SOL_TCP && optname == TCP_ULP) && level != SOL_TLS {
         return 0;
     }
 
-    if let Some(count) = BLOCKED.get_ptr_mut(0) {
-        unsafe { *count += 1 };
-    }
-    if let Some(mut entry) = EVENTS.reserve::<Blocked>(0) {
-        entry.write(Blocked {
+    let audit = MODE.get(0).is_some_and(|mode| *mode == MODE_AUDIT);
+    count(COUNT_REQUESTS);
+    if let Some(mut entry) = EVENTS.reserve::<Attempt>(0) {
+        entry.write(Attempt {
+            cgroup_id: unsafe { bpf_get_current_cgroup_id() },
             tgid: ctx.tgid(),
             uid: ctx.uid(),
-            cgroup_id: unsafe { bpf_get_current_cgroup_id() },
+            allowed: audit as u32,
+            level: level as u32,
             comm: ctx.command().unwrap_or_default(),
         });
         entry.submit(0);
+    } else {
+        count(COUNT_UNLOGGED);
     }
-    -EPERM
+    if audit { 0 } else { -EPERM }
 }
 
 #[cfg(not(test))]

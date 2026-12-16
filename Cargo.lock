@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "dirtywrap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aya",
@@ -174,14 +174,14 @@ dependencies = [
 
 [[package]]
 name = "dirtywrap-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aya",
 ]
 
 [[package]]
 name = "dirtywrap-ebpf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aya-ebpf",
  "dirtywrap-common",
