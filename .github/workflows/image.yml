@@ -19,6 +19,7 @@ permissions: {}
 
 env:
   PLATFORMS: linux/amd64,linux/arm64
+  BUILDKIT: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
 jobs:
   build:
@@ -42,7 +43,7 @@ jobs:
       # The Dockerfile cross-compiles, so both platforms build here without emulation.
       - name: Build
         run: |
-          docker buildx create --use --driver docker-container >/dev/null
+          docker buildx create --use --driver docker-container --driver-opt "image=$BUILDKIT" >/dev/null
           docker buildx build --platform "$PLATFORMS" --pull --output type=cacheonly .
 
   publish:
@@ -63,6 +64,13 @@ jobs:
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
 
+      # Before anything is published, so an image is never left unsigned because
+      # installing cosign failed.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
       - name: Log in to ghcr.io
         env:
           TOKEN: ${{ github.token }}
@@ -79,7 +87,7 @@ jobs:
           fi
           source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           licenses="MIT AND (MIT OR GPL-2.0-only)"
-          docker buildx create --use --driver docker-container >/dev/null
+          docker buildx create --use --driver docker-container --driver-opt "image=$BUILDKIT" >/dev/null
           docker buildx build --platform "$PLATFORMS" --pull --push "${tags[@]}" \
             --metadata-file /tmp/build.json \
             --label "org.opencontainers.image.source=$source" \
@@ -90,11 +98,6 @@ jobs:
             --annotation "index:org.opencontainers.image.licenses=$licenses" \
             .
           echo "image=$image@$(jq -r '."containerimage.digest"' /tmp/build.json)" >> "$GITHUB_OUTPUT"
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: v3.1.6
 
       # Keyless: signed with this workflow's GitHub OIDC identity and recorded in
       # Sigstore's public transparency log. Signs the digest, so every tag of it is
