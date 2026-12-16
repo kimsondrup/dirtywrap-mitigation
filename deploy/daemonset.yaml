@@ -1,0 +1,88 @@
+# Dirty Wrap (CVE-2026-145930): blocks kTLS with an eBPF LSM program, so nodes keep the
+# tls module and the Mellanox driver (Accelerated Networking) that depends on it.
+# Stopgap until the nodes run a fixed kernel.
+# Source: https://github.com/kimsondrup/dirtywrap-mitigation
+# CI publishes the image for every tag.
+#
+# Needs "bpf" in the node's active LSMs (/sys/kernel/security/lsm), as on AKS Ubuntu
+# 24.04 nodes. Elsewhere the pod logs "NOT protected" and stays NotReady.
+#
+# A pod is Ready only when its node is protected:
+#   kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o wide
+#   kubectl -n kube-system logs -l app=dirtywrap-ebpf --prefix --tail=-1
+# Every refused attempt is logged with its process and cgroup, which names the pod
+# (kubepods-...-pod<UID>.slice) and container (cri-containerd-<ID>.scope). Nothing on
+# these nodes uses kTLS, so any line other than the self-test is worth a look.
+#
+# The block is pinned in the host's /sys/fs/bpf and stays when the pod or DaemonSet is
+# deleted, until the node reboots. To remove it, before deleting the DaemonSet:
+#   for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
+#     kubectl -n kube-system exec "$p" -- /dirtywrap unload; done
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: dirtywrap-ebpf
+  namespace: kube-system
+  labels:
+    app: dirtywrap-ebpf
+    purpose: security-mitigation
+spec:
+  selector:
+    matchLabels:
+      app: dirtywrap-ebpf
+  template:
+    metadata:
+      labels:
+        app: dirtywrap-ebpf
+    spec:
+      # Host PIDs, so the log's pid is the one seen on the node.
+      hostPID: true
+      priorityClassName: system-node-critical
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: block
+          image: ghcr.io/kimsondrup/dirtywrap-mitigation:0.1.0
+          args: ["run"]
+          env:
+            - name: CGROUP_ROOT
+              value: /host/cgroup
+          readinessProbe:
+            exec:
+              command: ["/dirtywrap", "status"]
+            initialDelaySeconds: 2
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              # Loading parses the kernel's BTF: about 24 MB at peak, then about 6 MB.
+              memory: 64Mi
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+            - name: cgroup
+              mountPath: /host/cgroup
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi

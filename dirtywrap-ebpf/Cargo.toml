@@ -1,0 +1,17 @@
+[package]
+name = "dirtywrap-ebpf"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirtywrap-common = { path = "../dirtywrap-common" }
+
+aya-ebpf = { workspace = true }
+
+[build-dependencies]
+which = { workspace = true }
+
+[[bin]]
+name = "dirtywrap"
+path = "src/main.rs"
