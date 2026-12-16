@@ -7,19 +7,22 @@
 //!                            --audit, requests are logged but not refused.
 //!   dirtywrap status [--audit]
 //!                            exit 0 only if the block is pinned, `run` in this
-//!                            container verified it, and it is in the given
-//!                            mode (for a readiness probe)
+//!                            container verified it, it is in the given mode,
+//!                            and in enforce mode no kTLS keys installed
+//!                            before it are still in use (for a readiness probe)
 //!   dirtywrap scan           report the network namespaces that used kTLS
 //!   dirtywrap unload         remove the block, and stop `run` from installing
 //!                            it again in this container
 //!
 //! The block stays when this process or its pod stops: only `unload` or a
-//! reboot removes it. `run` replaces a pinned copy with its own, attaching the
-//! new one before the old one goes, so the node is never unprotected.
+//! reboot removes it. `run` replaces a pinned copy with its own: it attaches
+//! and tests the new one first, and replaces the old one only if the test
+//! passes, so the node is never unprotected.
 //!
 //! Host paths, as mounted in the container:
-//!   CGROUP_ROOT     the cgroup v2 mount (default /sys/fs/cgroup), to find a
-//!                   process's cgroup, and so its pod, from its cgroup ID
+//!   CGROUP_ROOT     the host's /sys/fs/cgroup (default /sys/fs/cgroup). On
+//!                   cgroup v2, finds a request's cgroup, and so its pod, from
+//!                   its cgroup ID; on cgroup v1, /proc/<pid>/cgroup is used
 //!   POD_LOGS        the kubelet's pod log directories, named
 //!                   <namespace>_<pod>_<pod UID> (default /var/log/pods)
 //!   CONTAINER_LOGS  the kubelet's container log links, named
@@ -103,31 +106,64 @@ fn run(audit: bool) -> Result<()> {
         sleep_forever();
     }
 
-    let mut ebpf = install(audit)?;
-    if !self_test(&ebpf, audit)? {
-        remove_block()?;
-        println!(
-            "RESULT: NOT protected: the block had no effect, so it was removed. \
-             Is \"bpf\" listed in /sys/kernel/security/lsm?"
-        );
-        sleep_forever();
+    // Tested before it replaces a pinned block, so a version that does not work
+    // leaves the working one in place. The kernel runs the newest program on a
+    // hook first, and stops at the first one that refuses.
+    let replacing = Path::new(&pin("link")).exists();
+    let (mut ebpf, link) = load(audit)?;
+    let shadowed = match self_test(&ebpf, audit, replacing)? {
+        Test::Works => false,
+        Test::Shadowed => true,
+        Test::NoEffect => {
+            drop(link);
+            return no_effect();
+        }
+    };
+    pin_block(&ebpf, link)?;
+    if shadowed {
+        // Only if the old block ran first: test again once it has gone, which
+        // takes a moment after its pin is replaced.
+        let mut result = Test::Shadowed;
+        for _ in 0..50 {
+            result = self_test(&ebpf, audit, true)?;
+            if !matches!(result, Test::Shadowed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        match result {
+            Test::Works => {}
+            Test::NoEffect => return no_effect(),
+            Test::Shadowed => bail!(
+                "self-test: another copy of the block is still attached and runs first \
+                 (see `bpftool link show`)"
+            ),
+        }
     }
     fs::write(VERIFIED, b"").with_context(|| format!("writing {VERIFIED}"))?;
+
+    let scan = scan();
+    let in_use = scan.as_ref().map_or(0, |s| s.in_use);
     if audit {
         println!("RESULT: audit mode: kTLS requests are logged and allowed. NOT protected.");
+    } else if in_use > 0 {
+        println!(
+            "RESULT: partly protected: kTLS requests are refused for every process on this \
+             node, but kTLS set up before the block keeps working (see the WARNING)"
+        );
     } else {
         println!("RESULT: protected: kTLS requests are refused for every process on this node");
     }
-
-    match scan() {
+    match &scan {
         Ok(scan) => {
             println!("{}", scan.summary);
-            if scan.live > 0 {
-                let (is, keeps) = if scan.live == 1 { ("is", "keeps") } else { ("are", "keep") };
+            if !audit && scan.in_use > 0 {
+                let is = if scan.in_use == 1 { "is" } else { "are" };
                 println!(
-                    "WARNING: {} set up before the block was installed {is} still open and \
-                     {keeps} working. Restart what holds them ({}), or reboot the node.",
-                    sockets(scan.live),
+                    "WARNING: {} installed before the block {is} still in use, so kTLS keeps \
+                     working on those sockets, and this pod stays NotReady until they are \
+                     closed. Restart what holds them ({}), or reboot the node.",
+                    keys(scan.in_use),
                     scan.holders.join(", ")
                 );
             }
@@ -137,7 +173,17 @@ fn run(audit: bool) -> Result<()> {
     println!(
         "Logging kTLS requests; repeats from one container are summed up at most once a minute"
     );
-    watch(&mut ebpf)
+    watch(&mut ebpf, !audit && in_use > 0)
+}
+
+/// Removes a block that does not work, says so, and waits.
+fn no_effect<T>() -> Result<T> {
+    remove_block()?;
+    println!(
+        "RESULT: NOT protected: the block had no effect, so it was removed. \
+         Is \"bpf\" listed in /sys/kernel/security/lsm?"
+    );
+    sleep_forever()
 }
 
 fn sleep_forever() -> ! {
@@ -146,11 +192,8 @@ fn sleep_forever() -> ! {
     }
 }
 
-/// Loads and attaches the program, then pins it and its maps over any pinned
-/// copy. Each is pinned under a temporary name and renamed over the old pin:
-/// replacing the link's pin detaches the old program, after the new one is
-/// attached.
-fn install(audit: bool) -> Result<Ebpf> {
+/// Loads the program and attaches it, next to any pinned copy.
+fn load(audit: bool) -> Result<(Ebpf, FdLink)> {
     let mut ebpf = Ebpf::load(aya::include_bytes_aligned!(concat!(
         env!("OUT_DIR"),
         "/dirtywrap"
@@ -170,7 +213,13 @@ fn install(audit: bool) -> Result<Ebpf> {
         .context("loading the program into the kernel")?;
     let link_id = prog.attach().context("attaching to the LSM hook")?;
     let link: FdLink = prog.take_link(link_id)?.into();
+    Ok((ebpf, link))
+}
 
+/// Pins the program and its maps over any pinned copy. Each is pinned under a
+/// temporary name and renamed over the old pin: replacing the link's pin
+/// detaches the old program.
+fn pin_block(ebpf: &Ebpf, link: FdLink) -> Result<()> {
     fs::create_dir_all(PIN_DIR).with_context(|| format!("creating {PIN_DIR}"))?;
     for name in MAPS {
         let map = ebpf.map(name).with_context(|| format!("{name} map missing"))?;
@@ -185,7 +234,7 @@ fn install(audit: bool) -> Result<Ebpf> {
             remove_if_exists(&entry.path().to_string_lossy())?;
         }
     }
-    Ok(ebpf)
+    Ok(())
 }
 
 fn replace_pin(path: &str, pin: impl FnOnce(&str) -> Result<()>) -> Result<()> {
@@ -231,9 +280,19 @@ fn probe() -> Result<io::Error> {
     Ok(io::Error::last_os_error())
 }
 
-/// Passes if the program counted a probe and, unless in audit mode, refused
-/// it with EPERM.
-fn self_test(ebpf: &Ebpf, audit: bool) -> Result<bool> {
+enum Test {
+    /// The new program saw the probe and, in enforce mode, it was refused.
+    Works,
+    /// The new program did not see the probe, and nothing refused it.
+    NoEffect,
+    /// Another copy of the block refused the probe before the new one saw it.
+    Shadowed,
+}
+
+/// Probes the newly loaded program. With another copy of the block still
+/// attached (`other`), a refusal may come from that one: in audit mode, that
+/// is expected.
+fn self_test(ebpf: &Ebpf, audit: bool, other: bool) -> Result<Test> {
     let attempts = || -> Result<u64> {
         let map = ebpf.map("ATTEMPTS").context("ATTEMPTS map missing")?;
         Ok(PerCpuArray::<_, u64>::try_from(map)?.get(&COUNT_REQUESTS, 0)?.iter().sum())
@@ -241,12 +300,22 @@ fn self_test(ebpf: &Ebpf, audit: bool) -> Result<bool> {
     let before = attempts()?;
     let err = probe()?;
     let counted = attempts()? > before;
-    let expected = if audit { libc::EINVAL } else { libc::EPERM };
-    match err.raw_os_error() {
-        Some(e) if e == expected && counted => Ok(true),
-        Some(libc::EINVAL) if !counted => Ok(false),
+    Ok(match (err.raw_os_error(), counted) {
+        (Some(libc::EPERM), true) if !audit || other => Test::Works,
+        (Some(libc::EINVAL), true) if audit => Test::Works,
+        (Some(libc::EPERM), false) if other => Test::Shadowed,
+        (Some(libc::EINVAL), false) => Test::NoEffect,
         _ => bail!("self-test: unexpected setsockopt error ({err}), counted: {counted}"),
-    }
+    })
+}
+
+/// Where requests come from: a cgroup ID (cgroup v2), a cgroup path from
+/// /proc/<pid>/cgroup (cgroup v1), or a process that is gone (cgroup v1).
+#[derive(PartialEq, Eq, Hash)]
+enum Origin {
+    Id(u64),
+    Path(String),
+    Gone,
 }
 
 /// One container (or host cgroup) that made kTLS requests.
@@ -260,11 +329,15 @@ struct Source {
 /// Logs each kTLS request with the pod and container that made it. After a
 /// line for a container, further requests from it within QUIET are counted
 /// and reported in one line.
-fn watch(ebpf: &mut Ebpf) -> Result<()> {
+fn watch(ebpf: &mut Ebpf, mut in_use: bool) -> Result<()> {
     let events = ebpf.take_map("EVENTS").context("EVENTS map missing")?;
     let mut events = RingBuf::try_from(events)?;
     let me = std::process::id();
-    let mut sources: HashMap<u64, Source> = HashMap::new();
+    // On cgroup v1, the cgroup ID the program records is the v2 root's for
+    // every process, so the process's own cgroup paths are used instead.
+    let cgroup_v2 = env_path("CGROUP_ROOT", "/sys/fs/cgroup").join("cgroup.controllers").exists();
+    let mut sources: HashMap<Origin, Source> = HashMap::new();
+    let mut checked = Instant::now();
     let unlogged = |ebpf: &Ebpf| -> Option<u64> {
         let map = PerCpuArray::<_, u64>::try_from(ebpf.map("ATTEMPTS")?).ok()?;
         Some(map.get(&COUNT_UNLOGGED, 0).ok()?.iter().sum())
@@ -281,9 +354,18 @@ fn watch(ebpf: &mut Ebpf) -> Result<()> {
                 continue; // the self-test
             }
             let now = Instant::now();
-            let first = !sources.contains_key(&a.cgroup_id);
-            let source = sources.entry(a.cgroup_id).or_insert_with(|| Source {
-                label: label_for_cgroup_id(a.cgroup_id),
+            let origin = if cgroup_v2 {
+                Origin::Id(a.cgroup_id)
+            } else {
+                proc_cgroup(a.tgid).map_or(Origin::Gone, Origin::Path)
+            };
+            let first = !sources.contains_key(&origin);
+            let source = sources.entry(origin).or_insert_with_key(|origin| Source {
+                label: match origin {
+                    Origin::Id(id) => label_for_cgroup_id(*id),
+                    Origin::Path(path) => label_for_cgroup(path, true),
+                    Origin::Gone => "unknown (the process exited before it was looked up)".into(),
+                },
                 verb: if a.allowed != 0 { "ALLOWED" } else { "BLOCKED" },
                 logged: now,
                 more: 0,
@@ -320,6 +402,16 @@ fn watch(ebpf: &mut Ebpf) -> Result<()> {
                 total - unlogged_reported
             );
             unlogged_reported = total;
+        }
+        if in_use && now.duration_since(checked) >= QUIET {
+            checked = now;
+            if scan().is_ok_and(|s| s.in_use == 0) {
+                println!(
+                    "RESULT: protected: the kTLS keys installed before the block are no \
+                     longer in use"
+                );
+                in_use = false;
+            }
         }
 
         // Sleep until the next request, so its cgroup is looked up while the
@@ -433,16 +525,23 @@ fn label_for_cgroup(cgroup: &str, with_container: bool) -> String {
 
 /// The pod UID and container ID in a kubelet cgroup path, for either cgroup
 /// driver:
-///   systemd:  .../kubepods-burstable-pod<UID, _ for ->.slice/cri-containerd-<ID>.scope
-///   cgroupfs: .../kubepods/burstable/pod<UID>/<ID>
-/// Takes the first pod cgroup under kubepods, and the container from the
-/// cgroup right below it: deeper cgroups belong to whatever runs inside the
-/// container, which could name them after another pod.
+///   systemd:  /kubepods.slice/kubepods-burstable.slice/
+///             kubepods-burstable-pod<UID, _ for ->.slice/cri-containerd-<ID>.scope
+///   cgroupfs: /kubepods/burstable/pod<UID>/<ID>
+/// Seen from another cgroup namespace, the path starts with "..", and then may
+/// start below kubepods. The path has to start with the kubelet's cgroups, so
+/// that cgroups named like them deeper down, such as in a systemd user's
+/// delegated subtree, do not count. Takes the first pod cgroup, and the
+/// container from the cgroup right below it: deeper cgroups belong to whatever
+/// runs inside the container, which could name them after another pod.
 fn pod_ids(cgroup: &str) -> (Option<String>, Option<String>) {
-    let parts: Vec<&str> = cgroup.split('/').collect();
-    let Some(start) = parts.iter().position(|p| p.starts_with("kubepods")) else {
-        return (None, None);
-    };
+    let parts: Vec<&str> = cgroup.split('/').filter(|p| !p.is_empty()).collect();
+    let start = parts.iter().position(|p| *p != "..").unwrap_or(parts.len());
+    match parts.get(start) {
+        Some(p) if p.starts_with("kubepods") => {}
+        Some(p) if start > 0 && (*p == "burstable" || *p == "besteffort" || p.starts_with("pod")) => {}
+        _ => return (None, None),
+    }
     for (i, part) in parts.iter().enumerate().skip(start) {
         let slice = part.trim_end_matches(".slice");
         let Some(at) = slice.rfind("pod") else { continue };
@@ -464,6 +563,44 @@ fn pod_ids(cgroup: &str) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
+/// A process's cgroup path, from /proc/<pid>/cgroup. None once the process is
+/// exiting: on cgroup v1, its cgroups then read as "/".
+fn proc_cgroup(pid: u32) -> Option<String> {
+    const PF_EXITING: u64 = 0x4;
+    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    // Read after the cgroups, so these were read before it started exiting.
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The fields after the process name, which may itself hold ")": state,
+    // ppid, pgrp, session, tty_nr, tpgid, flags.
+    let flags: u64 = stat.rsplit_once(')')?.1.split_whitespace().nth(6)?.parse().ok()?;
+    if flags & PF_EXITING != 0 {
+        return None;
+    }
+    pick_cgroup(&cgroup)
+}
+
+/// From /proc/<pid>/cgroup, which on cgroup v1 has a line per hierarchy: the
+/// path that names a pod, else the cgroup v2 one unless it is the root (on
+/// cgroup v1 hosts, the unused v2 hierarchy is listed as "0::/"), else
+/// systemd's, else the first.
+fn pick_cgroup(text: &str) -> Option<String> {
+    let lines: Vec<(&str, &str)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, ':');
+            fields.next()?;
+            Some((fields.next()?, fields.next()?))
+        })
+        .collect();
+    lines
+        .iter()
+        .find(|(_, path)| pod_ids(path).0.is_some())
+        .or_else(|| lines.iter().find(|(c, path)| c.is_empty() && *path != "/"))
+        .or_else(|| lines.iter().find(|(c, _)| *c == "name=systemd"))
+        .or(lines.first())
+        .map(|(_, path)| path.to_string())
+}
+
 fn find_log_name(dir: &Path, suffix: &str) -> Option<String> {
     fs::read_dir(dir)
         .ok()?
@@ -476,15 +613,16 @@ fn find_log_name(dir: &Path, suffix: &str) -> Option<String> {
 /// module keeps for each: sockets set up since the namespace was created (or
 /// the module loaded), and sockets using it now. Each pod has its own network
 /// namespace; the host's is shared with hostNetwork pods.
+/// The counts are of keys: a socket has one for each direction it encrypts.
 struct Scan {
     summary: String,
-    /// kTLS sockets open now, and the namespaces that hold them.
-    live: u64,
+    /// kTLS keys in use now, and the namespaces that hold them.
+    in_use: u64,
     holders: Vec<String>,
 }
 
-fn sockets(n: u64) -> String {
-    format!("{n} kTLS socket{}", if n == 1 { "" } else { "s" })
+fn keys(n: u64) -> String {
+    format!("{n} kTLS key{}", if n == 1 { "" } else { "s" })
 }
 
 fn scan() -> Result<Scan> {
@@ -495,7 +633,7 @@ fn scan() -> Result<Scan> {
     if !Path::new("/proc/1/net/tls_stat").exists() {
         return Ok(Scan {
             summary: "Past kTLS use on this node: none now: the tls module is not loaded".into(),
-            live: 0,
+            in_use: 0,
             holders: Vec::new(),
         });
     }
@@ -506,7 +644,7 @@ fn scan() -> Result<Scan> {
     // Oldest first: the host's init, then each pod's sandbox ("pause") process.
     pids.sort_unstable();
 
-    let (mut seen, mut used, mut live, mut holders) = (HashSet::new(), Vec::new(), 0, Vec::new());
+    let (mut seen, mut used, mut in_use, mut holders) = (HashSet::new(), Vec::new(), 0, Vec::new());
     for pid in pids {
         let Ok(ns) = fs::read_link(format!("/proc/{pid}/ns/net")) else {
             continue;
@@ -527,18 +665,19 @@ fn scan() -> Result<Scan> {
                 .sum()
         };
         let (total, now) = (sum(&TOTAL), sum(&NOW));
-        live += now;
+        in_use += now;
         if total + now == 0 {
             continue;
         }
         let who = if ns == host_ns {
             "host (the node's own processes and hostNetwork pods)".to_string()
         } else {
-            let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
-            let path = cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("?");
-            label_for_cgroup(path, false)
+            match proc_cgroup(pid) {
+                Some(path) => label_for_cgroup(&path, false),
+                None => format!("pid={pid} (cgroup unknown)"),
+            }
         };
-        used.push(format!("  {who}: {} set up so far, {now} open now", sockets(total)));
+        used.push(format!("  {who}: {} installed so far, {now} in use now", keys(total)));
         if now > 0 {
             holders.push(who);
         }
@@ -555,7 +694,7 @@ fn scan() -> Result<Scan> {
             used.join("\n")
         )
     };
-    Ok(Scan { summary, live, holders })
+    Ok(Scan { summary, in_use, holders })
 }
 
 fn status(audit: bool) -> Result<()> {
@@ -576,6 +715,18 @@ fn status(audit: bool) -> Result<()> {
             mode_name(mode),
             mode_name(expected)
         );
+    }
+    if mode == MODE_ENFORCE {
+        let scan = scan()?;
+        if scan.in_use > 0 {
+            bail!(
+                "partly protected: {} installed before the block {} still in use ({}). \
+                 Restart what holds them, or reboot the node.",
+                keys(scan.in_use),
+                if scan.in_use == 1 { "is" } else { "are" },
+                scan.holders.join(", ")
+            );
+        }
     }
     let (mode, done) = match mode {
         MODE_AUDIT => ("audit mode, NOT protected", "logged"),
@@ -606,11 +757,10 @@ fn unload() -> Result<()> {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    println!(
-        "WARNING: kTLS requests are still refused 5 seconds later: another copy of the \
-         program is still attached (see `bpftool link show`)"
-    );
-    Ok(())
+    bail!(
+        "kTLS requests are still refused 5 seconds later: another copy of the program is \
+         still attached (see `bpftool link show`)"
+    )
 }
 
 fn remove_block() -> Result<()> {
@@ -625,4 +775,100 @@ fn remove_block() -> Result<()> {
     }
     println!("Removed the block from {PIN_DIR}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UID: &str = "0a1b2c3d-1111-2222-3333-444455556666";
+    const CID: &str = "4f8e2d1c9b7a65f0e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a190";
+
+    fn ids(path: &str) -> (Option<String>, Option<String>) {
+        pod_ids(path)
+    }
+
+    #[test]
+    fn systemd_driver() {
+        let u = UID.replace('-', "_");
+        let path = format!(
+            "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod{u}.slice/cri-containerd-{CID}.scope"
+        );
+        assert_eq!(ids(&path), (Some(UID.into()), Some(CID.into())));
+        let guaranteed = format!("/kubepods.slice/kubepods-pod{u}.slice/cri-containerd-{CID}.scope");
+        assert_eq!(ids(&guaranteed), (Some(UID.into()), Some(CID.into())));
+    }
+
+    #[test]
+    fn cgroupfs_driver() {
+        assert_eq!(ids(&format!("/kubepods/besteffort/pod{UID}/{CID}")), (Some(UID.into()), Some(CID.into())));
+        assert_eq!(ids(&format!("/kubepods/pod{UID}/{CID}")), (Some(UID.into()), Some(CID.into())));
+        assert_eq!(ids(&format!("/kubepods/burstable/pod{UID}")), (Some(UID.into()), None));
+    }
+
+    #[test]
+    fn static_pod() {
+        let uid = "0123456789abcdef0123456789abcdef";
+        assert_eq!(ids(&format!("/kubepods/burstable/pod{uid}/{CID}")), (Some(uid.into()), Some(CID.into())));
+    }
+
+    #[test]
+    fn relative_to_another_cgroup_namespace() {
+        let u = UID.replace('-', "_");
+        let path = format!("/../../kubepods-besteffort-pod{u}.slice/cri-containerd-{CID}.scope");
+        assert_eq!(ids(&path), (Some(UID.into()), Some(CID.into())));
+        assert_eq!(ids(&format!("/../../pod{UID}/{CID}")), (Some(UID.into()), Some(CID.into())));
+        assert_eq!(ids(&format!("/../../../besteffort/pod{UID}/{CID}")), (Some(UID.into()), Some(CID.into())));
+    }
+
+    #[test]
+    fn nested_cgroups_do_not_name_another_pod() {
+        let other = "99999999-8888-7777-6666-555555555555";
+        let path = format!("/kubepods/burstable/pod{UID}/{CID}/kubepods/pod{other}/{CID}");
+        assert_eq!(ids(&path), (Some(UID.into()), Some(CID.into())));
+        // A container's own child cgroup is not the container.
+        let path = format!("/kubepods/burstable/pod{UID}/init/{CID}");
+        assert_eq!(ids(&path), (Some(UID.into()), None));
+    }
+
+    #[test]
+    fn not_a_pod() {
+        let u = UID.replace('-', "_");
+        for path in [
+            "/".to_string(),
+            "/system.slice/containerd.service".into(),
+            "/../../../system.slice/kubelet.service".into(),
+            format!("/user.slice/user-1000.slice/user@1000.service/kubepods-burstable-pod{u}.slice/x"),
+            format!("/../../../user.slice/kubepods-pod{u}.slice/cri-containerd-{CID}.scope"),
+            "/kubepods/burstable/podnot-a-uid".into(),
+        ] {
+            assert_eq!(ids(&path), (None, None), "{path}");
+        }
+    }
+
+    #[test]
+    fn host_labels() {
+        assert_eq!(label_for_cgroup("/system.slice/nginx.service", true), "host cgroup=/system.slice/nginx.service");
+        assert_eq!(label_for_cgroup("/../../system.slice/x.service", true), "host cgroup=/system.slice/x.service");
+        assert_eq!(label_for_cgroup("/", true), "host cgroup=/");
+    }
+
+    #[test]
+    fn picks_the_pod_cgroup_on_cgroup_v1() {
+        let v1 = format!(
+            "12:pids:/kubepods/burstable/pod{UID}/{CID}\n\
+             11:cpu,cpuacct:/kubepods/burstable/pod{UID}/{CID}\n\
+             1:name=systemd:/kubepods/burstable/pod{UID}/{CID}\n"
+        );
+        assert_eq!(pick_cgroup(&v1), Some(format!("/kubepods/burstable/pod{UID}/{CID}")));
+        let host = "12:pids:/system.slice/sshd.service\n1:name=systemd:/system.slice/sshd.service\n";
+        assert_eq!(pick_cgroup(host), Some("/system.slice/sshd.service".into()));
+        let legacy = "12:pids:/system.slice/a.service\n1:name=systemd:/system.slice/a.service\n0::/\n";
+        assert_eq!(pick_cgroup(legacy), Some("/system.slice/a.service".into()));
+        assert_eq!(pick_cgroup("0::/\n"), Some("/".into()));
+        let hybrid = "1:name=systemd:/user.slice\n0::/user.slice/user-0.slice/session-1.scope\n";
+        assert_eq!(pick_cgroup(hybrid), Some("/user.slice/user-0.slice/session-1.scope".into()));
+        assert_eq!(pick_cgroup("0::/system.slice/a:b.service\n"), Some("/system.slice/a:b.service".into()));
+        assert_eq!(pick_cgroup(""), None);
+    }
 }

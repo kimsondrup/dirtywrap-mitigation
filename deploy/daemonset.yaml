@@ -2,17 +2,22 @@
 # tls module and the Mellanox driver (Accelerated Networking) that depends on it.
 # Stopgap until the nodes run a fixed kernel.
 # Source: https://github.com/kimsondrup/dirtywrap-mitigation
-# CI publishes the image, for amd64 and arm64, for every tag.
+# CI publishes the image, for amd64 and arm64, for every version tag.
 #
 # Needs "bpf" in the node's active LSMs (/sys/kernel/security/lsm), as on AKS Ubuntu
-# 24.04 nodes and RHEL 8 or later. Elsewhere the pod logs "NOT protected" and stays
-# NotReady. Runs in kube-system, which Pod Security Admission usually exempts; in
-# another namespace, that namespace has to allow privileged pods.
+# 24.04 nodes and RHEL 8 or later, and kernel BTF. Where "bpf" is not active, the pod
+# logs "NOT protected" and stays NotReady; where the kernel has no BPF LSM support or
+# no BTF, it logs an ERROR and restarts. Runs in kube-system, which Pod Security
+# Admission usually exempts; in another namespace, that namespace has to allow
+# privileged pods.
 #
-# A node is unprotected from boot until its pod has installed the block. The pod logs a
-# WARNING if kTLS sockets set up before that are still open.
+# A node is unprotected from boot until its pod has installed the block. kTLS set up
+# before that keeps working until its sockets are closed: until then, the pod logs a
+# WARNING naming what holds them, and stays NotReady.
 #
-# A pod is Ready only when the block is active on its node:
+# A pod is Ready only when the block is active on its node. Compare DESIRED and READY
+# too, as a node whose pod was never created is not in the pod list:
+#   kubectl -n kube-system get ds dirtywrap-ebpf
 #   kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o wide
 #   kubectl -n kube-system logs -l app=dirtywrap-ebpf --prefix --tail=-1
 # At start, each pod logs which pods have used kTLS so far. Then it logs each kTLS
@@ -45,7 +50,9 @@ spec:
     matchLabels:
       app: dirtywrap-ebpf
   # The block stays in place while a node's pod is replaced, so many can be replaced
-  # at once, and a node where the pod cannot become Ready does not hold up the rest.
+  # at once. Pods that are not Ready count against maxUnavailable: if 10% or more of
+  # the nodes cannot run the block, such as a node pool without "bpf" in its LSMs,
+  # updates stop. Keep the DaemonSet off such nodes with the node affinity below.
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -58,6 +65,8 @@ spec:
       # Host PIDs, so the log's pid is the one seen on the node, and so the start-up
       # check can read every pod's kTLS counters.
       hostPID: true
+      # The loader does not use the Kubernetes API.
+      automountServiceAccountToken: false
       priorityClassName: system-node-critical
       nodeSelector:
         kubernetes.io/os: linux
@@ -101,6 +110,7 @@ spec:
               memory: 64Mi
           securityContext:
             privileged: true
+            readOnlyRootFilesystem: true
           volumeMounts:
             - name: bpffs
               mountPath: /sys/fs/bpf
