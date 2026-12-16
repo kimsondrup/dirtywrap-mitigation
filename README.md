@@ -77,3 +77,12 @@ root from an unprivileged user without the block, `Operation not permitted` with
 Every `TCP_ULP` path was refused for root, an unprivileged user and containers, 64-bit,
 32-bit and io_uring. OpenSSL 3.5 and GnuTLS 3.8 with kTLS enabled fell back to
 userspace TLS. Overhead is about 0.1 µs per `setsockopt` call.
+
+## License
+
+The eBPF program (`dirtywrap-ebpf/`) and the definitions it shares with the loader
+(`dirtywrap-common/`) are dual licensed under the MIT license ([LICENSE](LICENSE)) or
+the GNU General Public License, version 2 ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), at your
+option. The kernel only loads LSM programs that declare a GPL-compatible license.
+
+Everything else is under the MIT license.

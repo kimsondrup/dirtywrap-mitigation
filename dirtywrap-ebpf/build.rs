@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 use which::which;
 
 /// The eBPF build needs the `bpf-linker` binary, which cargo cannot express as

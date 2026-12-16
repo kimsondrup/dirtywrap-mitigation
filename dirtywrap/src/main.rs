@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! Loads the Dirty Wrap (CVE-2026-145930) block, pins it in /sys/fs/bpf so it
 //! outlives this process, checks that it works, and logs refused attempts.
 //!

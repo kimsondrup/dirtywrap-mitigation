@@ -4,7 +4,7 @@ members = ["dirtywrap", "dirtywrap-common", "dirtywrap-ebpf"]
 default-members = ["dirtywrap", "dirtywrap-common"]
 
 [workspace.package]
-license = "MIT OR Apache-2.0"
+license = "MIT"
 edition = "2024"
 
 [workspace.dependencies]

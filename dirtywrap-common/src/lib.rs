@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
 #![no_std]
 
 /// A refused setsockopt(TCP_ULP), sent from the kernel program to the loader.
