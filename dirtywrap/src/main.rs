@@ -2,17 +2,22 @@
 //! Loads the Dirty Wrap (CVE-2026-145930) block, pins it in /sys/fs/bpf so it
 //! outlives this process, checks that it works, and logs kTLS requests.
 //!
-//!   dirtywrap run [--audit]  install the block, self-test, report past kTLS
+//!   dirtywrap run [--audit] [--allow-host-root]
+//!                            install the block, self-test, report past kTLS
 //!                            use, then log kTLS requests until stopped. With
 //!                            --audit, requests are logged but not refused.
+//!                            With --allow-host-root, or ALLOW_HOST_ROOT=true,
+//!                            processes with every capability in the host's
+//!                            user namespace may set up kTLS, as tlshd does for
+//!                            NFS and NVMe/TCP over TLS.
 //!   dirtywrap status [--audit]
 //!                            exit 0 only if the block is pinned, `run` in this
 //!                            container verified it, it is in the given mode,
 //!                            and in enforce mode no kTLS keys installed
 //!                            before it are still in use (for a readiness probe)
 //!   dirtywrap scan           report the network namespaces that used kTLS
-//!   dirtywrap unload         remove the block, and stop `run` from installing
-//!                            it again in this container
+//!   dirtywrap unload         remove the block, and, in a pod (POD_UID set),
+//!                            stop `run` from installing it again in this pod
 //!
 //! The block stays when this process or its pod stops: only `unload` or a
 //! reboot removes it. `run` replaces a pinned copy with its own: it attaches
@@ -28,6 +33,9 @@
 //!   CONTAINER_LOGS  the kubelet's container log links, named
 //!                   <pod>_<namespace>_<container>-<container ID>.log
 //!                   (default /var/log/containers)
+//! And from the pod, through the Downward API:
+//!   ALLOW_HOST_ROOT "true" for --allow-host-root
+//!   POD_UID         the pod's UID, which `unload` records
 
 use std::{
     collections::{HashMap, HashSet},
@@ -42,25 +50,33 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod kernel_btf;
+
 use anyhow::{Context, Result, anyhow, bail};
 use aya::{
     Btf, Ebpf,
-    maps::{Array, Map, MapData, PerCpuArray, RingBuf},
+    maps::{Array, HashMap as BpfHashMap, Map, MapData, PerCpuArray, RingBuf},
     programs::{
         Lsm,
         links::{FdLink, PinnedLink},
     },
 };
-use dirtywrap_common::{Attempt, COUNT_REQUESTS, COUNT_UNLOGGED, MODE_AUDIT, MODE_ENFORCE, SOL_TLS};
+use dirtywrap_common::{
+    Attempt, COUNT_HOST_ROOT, COUNT_REQUESTS, COUNT_UNLOGGED, MODE_AUDIT, MODE_ENFORCE,
+    OPT_ALL_CAPS, OPT_CRED_CAP_EFFECTIVE, OPT_CRED_USER_NS, OPT_HOST_ROOT, OPT_SOCKET_SK,
+    OPT_TASK_CRED, OPT_USER_NS_LEVEL, OPTIONS, SOL_TLS, VERDICT_AUDIT, VERDICT_HOST_ROOT,
+};
+use kernel_btf::KernelBtf;
 
 const PIN_DIR: &str = "/sys/fs/bpf/dirtywrap";
 /// The program's maps, pinned under their names in lower case.
-const MAPS: [&str; 3] = ["MODE", "ATTEMPTS", "EVENTS"];
+const MAPS: [&str; 5] = ["MODE", "OPTIONS", "ATTEMPTS", "EVENTS", "HOST_ROOT_KEYS"];
 /// Written by `run` once the self-test passes; read by `status`. In a pod,
 /// /tmp is an emptyDir, so this lasts as long as the pod.
 const VERIFIED: &str = "/tmp/dirtywrap-verified";
-/// Written by `unload`, so that `run` does not install the block again if
-/// its container restarts before the DaemonSet is deleted.
+/// Written by `unload` in a pod, with the pod's UID, so that `run` does not
+/// install the block again if its container restarts before the DaemonSet is
+/// deleted.
 const UNLOADED: &str = "/tmp/dirtywrap-unloaded";
 /// Repeated requests from one container are logged at most this often.
 const QUIET: Duration = Duration::from_secs(60);
@@ -72,15 +88,17 @@ fn pin(name: &str) -> String {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = match args.as_slice() {
-        ["run"] => run(false),
-        ["run", "--audit"] => run(true),
-        ["status"] => status(false),
-        ["status", "--audit"] => status(true),
-        ["scan"] => scan().map(|scan| println!("{}", scan.summary)),
-        ["unload"] => unload(),
+    let (audit, host_root) = (args.contains(&"--audit"), args.contains(&"--allow-host-root"));
+    let flags = args.iter().skip(1).filter(|a| **a != "--audit" && **a != "--allow-host-root");
+    let result = match (args.first().copied(), flags.count()) {
+        (Some("run"), 0) => allow_host_root(host_root).and_then(|host_root| run(audit, host_root)),
+        (Some("status"), 0) if !host_root => status(audit),
+        (Some("scan"), 0) if !audit && !host_root => scan().map(|scan| println!("{}", scan.summary)),
+        (Some("unload"), 0) if !audit && !host_root => unload(),
         _ => {
-            eprintln!("usage: dirtywrap run [--audit] | status [--audit] | scan | unload");
+            eprintln!(
+                "usage: dirtywrap run [--audit] [--allow-host-root] | status [--audit] | scan | unload"
+            );
             return ExitCode::from(2);
         }
     };
@@ -93,12 +111,26 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(audit: bool) -> Result<()> {
+/// --allow-host-root, or ALLOW_HOST_ROOT, which a DaemonSet sets from a pod
+/// label so that the label shows where it is on.
+fn allow_host_root(flag: bool) -> Result<bool> {
+    match std::env::var("ALLOW_HOST_ROOT").unwrap_or_default().as_str() {
+        "true" => Ok(true),
+        "" | "false" => Ok(flag),
+        other => bail!("ALLOW_HOST_ROOT is {other:?}: it has to be \"true\" or \"false\""),
+    }
+}
+
+fn pod_uid() -> Option<String> {
+    std::env::var("POD_UID").ok().filter(|uid| !uid.is_empty())
+}
+
+fn run(audit: bool, host_root: bool) -> Result<()> {
     let _ = fs::remove_file(VERIFIED);
     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     println!("dirtywrap {}, kernel {}", env!("CARGO_PKG_VERSION"), kernel.trim());
 
-    if Path::new(UNLOADED).exists() {
+    if pod_uid().is_some_and(|uid| fs::read_to_string(UNLOADED).is_ok_and(|m| m == uid)) {
         println!(
             "RESULT: NOT protected: `dirtywrap unload` removed the block in this pod, so it \
              is not installed again. Replace the pod to install it."
@@ -110,16 +142,26 @@ fn run(audit: bool) -> Result<()> {
     // leaves the working one in place. The kernel runs the newest program on a
     // hook first, and stops at the first one that refuses.
     let replacing = Path::new(&pin("link")).exists();
-    let (mut ebpf, link) = load(audit)?;
+    let options = match host_root.then(host_root_options) {
+        Some(Err(e)) => {
+            println!(
+                "WARNING: host root cannot be let through, so it is refused like every \
+                 other process: {e:#}"
+            );
+            None
+        }
+        other => other.transpose()?,
+    };
+    let (mut ebpf, links) = load(audit, options.as_ref())?;
     let shadowed = match self_test(&ebpf, audit, replacing)? {
         Test::Works => false,
         Test::Shadowed => true,
         Test::NoEffect => {
-            drop(link);
+            drop(links);
             return no_effect();
         }
     };
-    pin_block(&ebpf, link)?;
+    pin_block(&mut ebpf, links, options.is_some())?;
     if shadowed {
         // Only if the old block ran first: test again once it has gone, which
         // takes a moment after its pin is replaced.
@@ -140,40 +182,100 @@ fn run(audit: bool) -> Result<()> {
             ),
         }
     }
+    let host_root = options.is_some() && host_root_works(&mut ebpf)?;
     fs::write(VERIFIED, b"").with_context(|| format!("writing {VERIFIED}"))?;
 
     let scan = scan();
-    let in_use = scan.as_ref().map_or(0, |s| s.in_use);
+    let exempt = host_root_keys();
+    let in_use = scan.as_ref().map_or(0, |s| s.in_use.saturating_sub(exempt));
+    let refused = if host_root {
+        "kTLS requests are refused for every process on this node but host root \
+         (allow-host-root: processes with every capability on the host)"
+    } else {
+        "kTLS requests are refused for every process on this node"
+    };
     if audit {
         println!("RESULT: audit mode: kTLS requests are logged and allowed. NOT protected.");
     } else if in_use > 0 {
         println!(
-            "RESULT: partly protected: kTLS requests are refused for every process on this \
-             node, but kTLS set up before the block keeps working (see the WARNING)"
+            "RESULT: partly protected: {refused}, but kTLS set up before the block keeps \
+             working (see the WARNING)"
         );
     } else {
-        println!("RESULT: protected: kTLS requests are refused for every process on this node");
+        println!("RESULT: protected: {refused}");
     }
     match &scan {
         Ok(scan) => {
             println!("{}", scan.summary);
-            if !audit && scan.in_use > 0 {
-                let is = if scan.in_use == 1 { "is" } else { "are" };
+            if exempt > 0 {
+                println!("  ({} in use now came from host root, which is allowed)", keys(exempt));
+            }
+            if !audit && in_use > 0 {
+                let (is, it) = if in_use == 1 { ("is", "it") } else { ("are", "them") };
                 println!(
                     "WARNING: {} installed before the block {is} still in use, so kTLS keeps \
-                     working on those sockets, and this pod stays NotReady until they are \
-                     closed. Restart what holds them ({}), or reboot the node.",
-                    keys(scan.in_use),
-                    scan.holders.join(", ")
+                     working on {} sockets, and this pod stays NotReady until they are \
+                     closed. Restart what holds {it}, or reboot the node. In use in: {}",
+                    keys(in_use),
+                    if in_use == 1 { "its" } else { "their" },
+                    scan.holders.join("; ")
                 );
             }
         }
         Err(e) => println!("Past kTLS use on this node: could not check: {e:#}"),
     }
     println!(
-        "Logging kTLS requests; repeats from one container are summed up at most once a minute"
+        "Logging kTLS requests; repeats from one container are summed up once a minute"
     );
     watch(&mut ebpf, !audit && in_use > 0)
+}
+
+/// Struct offsets and settings for the host root exemption.
+fn host_root_options() -> Result<[u64; OPTIONS as usize]> {
+    let btf = KernelBtf::from_sys_fs()?;
+    let last: u32 = fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        .context("reading /proc/sys/kernel/cap_last_cap")?
+        .trim()
+        .parse()
+        .context("parsing /proc/sys/kernel/cap_last_cap")?;
+    let mut options = [0; OPTIONS as usize];
+    options[OPT_HOST_ROOT as usize] = 1;
+    options[OPT_ALL_CAPS as usize] = u64::MAX >> (63 - last.min(63));
+    options[OPT_TASK_CRED as usize] = btf.offset("task_struct", "cred")?;
+    options[OPT_CRED_USER_NS as usize] = btf.offset("cred", "user_ns")?;
+    options[OPT_CRED_CAP_EFFECTIVE as usize] = btf.offset("cred", "cap_effective")?;
+    options[OPT_USER_NS_LEVEL as usize] = btf.offset("user_namespace", "level")?;
+    options[OPT_SOCKET_SK as usize] = btf.offset("socket", "sk")?;
+    Ok(options)
+}
+
+fn counter(ebpf: &Ebpf, index: u32) -> Result<u64> {
+    let map = ebpf.map("ATTEMPTS").context("ATTEMPTS map missing")?;
+    Ok(PerCpuArray::<_, u64>::try_from(map)?.get(&index, 0)?.iter().sum())
+}
+
+/// Tests the exemption with a request from this process, which has every
+/// capability: the program has to let it through as host root. Until it has
+/// gone, a block this one replaced may still refuse it. If the test fails,
+/// turns the exemption off, so that status shows it is off.
+fn host_root_works(ebpf: &mut Ebpf) -> Result<bool> {
+    for _ in 0..50 {
+        let before = counter(ebpf, COUNT_HOST_ROOT)?;
+        let err = probe_here()?;
+        match (counter(ebpf, COUNT_HOST_ROOT)? > before, err.raw_os_error()) {
+            (true, Some(libc::EINVAL)) => return Ok(true),
+            (true, Some(libc::EPERM)) => thread::sleep(Duration::from_millis(100)),
+            _ => break,
+        }
+    }
+    println!(
+        "WARNING: allow-host-root is on, but this loader, which has every capability, was not \
+         let through, so host root is refused like every other process"
+    );
+    Array::<_, u64>::try_from(ebpf.map_mut("OPTIONS").context("OPTIONS map missing")?)?
+        .set(OPT_HOST_ROOT, &0, 0)
+        .context("turning the exemption off")?;
+    Ok(false)
 }
 
 /// Removes a block that does not work, says so, and waits.
@@ -192,43 +294,77 @@ fn sleep_forever() -> ! {
     }
 }
 
-/// Loads the program and attaches it, next to any pinned copy.
-fn load(audit: bool) -> Result<(Ebpf, FdLink)> {
+/// Loads the program and attaches it, next to any pinned copy; with the host
+/// root exemption (`options`), also the program that forgets freed sockets.
+/// Returns the links with the names to pin them under.
+fn load(audit: bool, options: Option<&[u64; OPTIONS as usize]>) -> Result<(Ebpf, Vec<(&'static str, FdLink)>)> {
     let mut ebpf = Ebpf::load(aya::include_bytes_aligned!(concat!(
         env!("OUT_DIR"),
         "/dirtywrap"
     )))
     .context("loading the eBPF object")?;
-    // Before attaching, so the program never runs in the other mode.
+    // Before attaching, so the program never runs with other settings.
     Array::<_, u32>::try_from(ebpf.map_mut("MODE").context("MODE map missing")?)?
         .set(0, &if audit { MODE_AUDIT } else { MODE_ENFORCE }, 0)
         .context("setting the mode")?;
+    if let Some(options) = options {
+        let mut map = Array::<_, u64>::try_from(ebpf.map_mut("OPTIONS").context("OPTIONS map missing")?)?;
+        for (index, value) in (0..).zip(options) {
+            map.set(index, value, 0).context("setting the options")?;
+        }
+    }
 
     let btf = Btf::from_sys_fs().context("reading the kernel's BTF")?;
-    let prog: &mut Lsm = ebpf
-        .program_mut("socket_setsockopt")
-        .context("program missing from the object")?
-        .try_into()?;
-    prog.load("socket_setsockopt", &btf)
-        .context("loading the program into the kernel")?;
-    let link_id = prog.attach().context("attaching to the LSM hook")?;
-    let link: FdLink = prog.take_link(link_id)?.into();
-    Ok((ebpf, link))
+    let mut links = vec![("link", attach(&mut ebpf, &btf, "socket_setsockopt")?)];
+    if options.is_some() {
+        links.push(("link_sk_free", attach(&mut ebpf, &btf, "sk_free_security")?));
+    }
+    Ok((ebpf, links))
 }
 
-/// Pins the program and its maps over any pinned copy. Each is pinned under a
-/// temporary name and renamed over the old pin: replacing the link's pin
-/// detaches the old program.
-fn pin_block(ebpf: &Ebpf, link: FdLink) -> Result<()> {
+fn attach(ebpf: &mut Ebpf, btf: &Btf, hook: &str) -> Result<FdLink> {
+    let prog: &mut Lsm = ebpf
+        .program_mut(hook)
+        .with_context(|| format!("program {hook} missing from the object"))?
+        .try_into()?;
+    prog.load(hook, btf)
+        .with_context(|| format!("loading the {hook} program into the kernel"))?;
+    let link_id = prog.attach().with_context(|| format!("attaching to the {hook} LSM hook"))?;
+    Ok(prog.take_link(link_id)?.into())
+}
+
+/// Pins the programs and their maps over any pinned copy. Each is pinned under
+/// a temporary name and renamed over the old pin: replacing a link's pin
+/// detaches the old program. With the exemption, first carries the old
+/// block's host root keys over, so they are not taken for kTLS set up before
+/// the block.
+fn pin_block(ebpf: &mut Ebpf, links: Vec<(&'static str, FdLink)>, host_root: bool) -> Result<()> {
     fs::create_dir_all(PIN_DIR).with_context(|| format!("creating {PIN_DIR}"))?;
+    if host_root {
+        let old = MapData::from_pin(pin("HOST_ROOT_KEYS"))
+            .ok()
+            .and_then(|map| BpfHashMap::<_, u64, u32>::try_from(Map::HashMap(map)).ok());
+        if let Some(old) = old {
+            let mut new = BpfHashMap::<_, u64, u32>::try_from(
+                ebpf.map_mut("HOST_ROOT_KEYS").context("HOST_ROOT_KEYS map missing")?,
+            )?;
+            for (sk, keys) in old.iter().flatten() {
+                let _ = new.insert(&sk, &keys, 0);
+            }
+        }
+    }
     for name in MAPS {
         let map = ebpf.map(name).with_context(|| format!("{name} map missing"))?;
         replace_pin(&pin(name), |tmp| Ok(map.pin(tmp)?))?;
     }
-    replace_pin(&pin("link"), |tmp| Ok(link.pin(tmp).map(drop)?))?;
-    // Anything else is left over: by an older version (0.1.0's "blocked"), or
-    // by a loader that stopped between pinning and renaming.
-    let ours: Vec<String> = MAPS.iter().chain(&["link"]).map(|n| n.to_lowercase()).collect();
+    let mut ours: Vec<String> = MAPS.iter().map(|n| n.to_lowercase()).collect();
+    for (name, link) in links {
+        replace_pin(&pin(name), |tmp| Ok(link.pin(tmp).map(drop)?))?;
+        ours.push(name.to_string());
+    }
+    // Anything else is left over: by an older version (0.1.0's "blocked"), by
+    // a block with the exemption ("link_sk_free"), or by a loader that stopped
+    // between pinning and renaming.
     for entry in fs::read_dir(PIN_DIR)?.flatten() {
         if !ours.iter().any(|n| entry.file_name() == n.as_str()) {
             remove_if_exists(&entry.path().to_string_lossy())?;
@@ -255,10 +391,50 @@ fn remove_if_exists(path: &str) -> Result<()> {
     }
 }
 
-/// Makes a request the block sees: TCP_ULP with an empty name, which the
-/// kernel refuses with EINVAL without looking for a ULP, and the block with
-/// EPERM. Returns the error.
+/// Makes a request the block sees, from a thread without capabilities, so
+/// that the host root exemption does not apply. Returns the error.
 fn probe() -> Result<io::Error> {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| drop_capabilities().and_then(|()| probe_here()))
+            .join()
+            .map_err(|_| anyhow!("the probe thread panicked"))?
+    })
+}
+
+/// Clears the calling thread's effective capabilities. The capset system
+/// call changes only the calling thread, unlike the C library's wrappers.
+fn drop_capabilities() -> Result<()> {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let mut header = Header { version: 0x2008_0522, pid: 0 };
+    let mut data = [Data::default(); 2];
+    if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error()).context("capget");
+    }
+    for d in &mut data {
+        d.effective = 0;
+    }
+    if unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error()).context("capset");
+    }
+    Ok(())
+}
+
+/// Makes a request the block sees, from the calling thread: TCP_ULP with an
+/// empty name, which the kernel refuses with EINVAL without looking for a
+/// ULP, and the block with EPERM. Returns the error.
+fn probe_here() -> Result<io::Error> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error()).context("probe socket");
@@ -293,13 +469,9 @@ enum Test {
 /// attached (`other`), a refusal may come from that one: in audit mode, that
 /// is expected.
 fn self_test(ebpf: &Ebpf, audit: bool, other: bool) -> Result<Test> {
-    let attempts = || -> Result<u64> {
-        let map = ebpf.map("ATTEMPTS").context("ATTEMPTS map missing")?;
-        Ok(PerCpuArray::<_, u64>::try_from(map)?.get(&COUNT_REQUESTS, 0)?.iter().sum())
-    };
-    let before = attempts()?;
+    let before = counter(ebpf, COUNT_REQUESTS)?;
     let err = probe()?;
-    let counted = attempts()? > before;
+    let counted = counter(ebpf, COUNT_REQUESTS)? > before;
     Ok(match (err.raw_os_error(), counted) {
         (Some(libc::EPERM), true) if !audit || other => Test::Works,
         (Some(libc::EINVAL), true) if audit => Test::Works,
@@ -318,12 +490,14 @@ enum Origin {
     Gone,
 }
 
-/// One container (or host cgroup) that made kTLS requests.
+/// One container (or host cgroup) that made kTLS requests with one outcome.
 struct Source {
     label: String,
     verb: &'static str,
     logged: Instant,
     more: u64,
+    /// The names of the processes that made the `more` requests, up to 4.
+    names: Vec<String>,
 }
 
 /// Logs each kTLS request with the pod and container that made it. After a
@@ -336,8 +510,13 @@ fn watch(ebpf: &mut Ebpf, mut in_use: bool) -> Result<()> {
     // On cgroup v1, the cgroup ID the program records is the v2 root's for
     // every process, so the process's own cgroup paths are used instead.
     let cgroup_v2 = env_path("CGROUP_ROOT", "/sys/fs/cgroup").join("cgroup.controllers").exists();
-    let mut sources: HashMap<Origin, Source> = HashMap::new();
+    let mut sources: HashMap<(Origin, u32), Source> = HashMap::new();
     let mut checked = Instant::now();
+    // This container's requests are not logged: `unload`'s probe can come
+    // while the block is still attached. The cgroup is learnt from the
+    // self-test's requests, which come first.
+    let mut own_cgroup = None;
+    let own_path = proc_cgroup(me);
     let unlogged = |ebpf: &Ebpf| -> Option<u64> {
         let map = PerCpuArray::<_, u64>::try_from(ebpf.map("ATTEMPTS")?).ok()?;
         Some(map.get(&COUNT_UNLOGGED, 0).ok()?.iter().sum())
@@ -351,7 +530,19 @@ fn watch(ebpf: &mut Ebpf, mut in_use: bool) -> Result<()> {
             let a: Attempt = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
             drop(item);
             if a.tgid == me {
+                own_cgroup.get_or_insert(a.cgroup_id);
                 continue; // the self-test
+            }
+            // Set by the process itself: escaped, so it cannot forge lines.
+            let comm = a.comm.split(|&b| b == 0).next().unwrap_or_default();
+            let comm = String::from_utf8_lossy(comm).escape_debug().to_string();
+            let own = if cgroup_v2 {
+                own_cgroup == Some(a.cgroup_id)
+            } else {
+                own_path.is_some() && proc_cgroup(a.tgid) == own_path
+            };
+            if own && comm == "dirtywrap" {
+                continue;
             }
             let now = Instant::now();
             let origin = if cgroup_v2 {
@@ -359,29 +550,36 @@ fn watch(ebpf: &mut Ebpf, mut in_use: bool) -> Result<()> {
             } else {
                 proc_cgroup(a.tgid).map_or(Origin::Gone, Origin::Path)
             };
-            let first = !sources.contains_key(&origin);
-            let source = sources.entry(origin).or_insert_with_key(|origin| Source {
+            let key = (origin, a.verdict);
+            let first = !sources.contains_key(&key);
+            let source = sources.entry(key).or_insert_with_key(|(origin, verdict)| Source {
                 label: match origin {
                     Origin::Id(id) => label_for_cgroup_id(*id),
                     Origin::Path(path) => label_for_cgroup(path, true),
                     Origin::Gone => "unknown (the process exited before it was looked up)".into(),
                 },
-                verb: if a.allowed != 0 { "ALLOWED" } else { "BLOCKED" },
+                verb: match *verdict {
+                    VERDICT_AUDIT => "ALLOWED",
+                    VERDICT_HOST_ROOT => "EXEMPT",
+                    _ => "BLOCKED",
+                },
                 logged: now,
                 more: 0,
+                names: Vec::new(),
             });
             if !first && now.duration_since(source.logged) < QUIET {
                 source.more += 1;
+                if source.names.len() < 4 && !source.names.contains(&comm) {
+                    source.names.push(comm);
+                }
                 continue;
             }
             report_more(source);
-            let comm = a.comm.split(|&b| b == 0).next().unwrap_or_default();
             println!(
                 "{}  {}  process={} pid={} uid={} option={}",
                 source.verb,
                 source.label,
-                // Set by the process itself: escaped, so it cannot forge lines.
-                String::from_utf8_lossy(comm).escape_debug(),
+                comm,
                 a.tgid,
                 a.uid,
                 if a.level == SOL_TLS as u32 { "SOL_TLS" } else { "TCP_ULP" },
@@ -405,7 +603,7 @@ fn watch(ebpf: &mut Ebpf, mut in_use: bool) -> Result<()> {
         }
         if in_use && now.duration_since(checked) >= QUIET {
             checked = now;
-            if scan().is_ok_and(|s| s.in_use == 0) {
+            if scan().is_ok_and(|s| s.in_use <= host_root_keys()) {
                 println!(
                     "RESULT: protected: the kTLS keys installed before the block are no \
                      longer in use"
@@ -430,12 +628,28 @@ fn report_more(source: &mut Source) {
     if source.more > 0 {
         let s = if source.more == 1 { "" } else { "s" };
         println!(
-            "{}  {}  {} more request{s} in the last minute",
-            source.verb, source.label, source.more
+            "{}  {}  {} more request{s} in the last minute, from {}",
+            source.verb,
+            source.label,
+            source.more,
+            source.names.join(", ")
         );
         source.more = 0;
+        source.names.clear();
         source.logged = Instant::now();
     }
+}
+
+fn requests(n: u64) -> String {
+    format!("{n} kTLS request{}", if n == 1 { "" } else { "s" })
+}
+
+/// kTLS keys in use that host root installed, from the pinned block.
+fn host_root_keys() -> u64 {
+    MapData::from_pin(pin("HOST_ROOT_KEYS"))
+        .ok()
+        .and_then(|map| BpfHashMap::<_, u64, u32>::try_from(Map::HashMap(map)).ok())
+        .map_or(0, |map| map.iter().flatten().map(|(_, keys)| u64::from(keys)).sum())
 }
 
 fn env_path(name: &str, default: &str) -> PathBuf {
@@ -737,10 +951,11 @@ fn scan() -> Result<Scan> {
             holders.push(who);
         }
     }
-    let checked = format!(
-        "the host's and {} other network namespaces",
-        seen.len().saturating_sub(1)
-    );
+    let checked = match seen.len().saturating_sub(1) {
+        0 => "the host's network namespace".to_string(),
+        1 => "the host's and 1 other network namespace".to_string(),
+        n => format!("the host's and {n} other network namespaces"),
+    };
     let summary = if used.is_empty() {
         format!("Past kTLS use on this node: none (checked {checked})")
     } else {
@@ -759,10 +974,10 @@ fn status(audit: bool) -> Result<()> {
     }
     let open = |name: &str| MapData::from_pin(pin(name)).with_context(|| format!("opening {name}"));
     let mode = Array::<_, u32>::try_from(Map::Array(open("MODE")?))?.get(&0, 0)?;
-    let attempts: u64 = PerCpuArray::<_, u64>::try_from(Map::PerCpuArray(open("ATTEMPTS")?))?
-        .get(&COUNT_REQUESTS, 0)?
-        .iter()
-        .sum();
+    let counts = PerCpuArray::<_, u64>::try_from(Map::PerCpuArray(open("ATTEMPTS")?))?;
+    let count = |index: u32| -> Result<u64> { Ok(counts.get(&index, 0)?.iter().sum()) };
+    let (all, host_root) = (count(COUNT_REQUESTS)?, count(COUNT_HOST_ROOT)?);
+    let exempting = Array::<_, u64>::try_from(Map::Array(open("OPTIONS")?))?.get(&OPT_HOST_ROOT, 0)? != 0;
     let expected = if audit { MODE_AUDIT } else { MODE_ENFORCE };
     if mode != expected {
         bail!(
@@ -773,22 +988,34 @@ fn status(audit: bool) -> Result<()> {
     }
     if mode == MODE_ENFORCE {
         let scan = scan()?;
-        if scan.in_use > 0 {
+        let in_use = scan.in_use.saturating_sub(host_root_keys());
+        if in_use > 0 {
+            let (is, it) = if in_use == 1 { ("is", "it") } else { ("are", "them") };
             bail!(
-                "partly protected: {} installed before the block {} still in use ({}). \
-                 Restart what holds them, or reboot the node.",
-                keys(scan.in_use),
-                if scan.in_use == 1 { "is" } else { "are" },
-                scan.holders.join(", ")
+                "partly protected: {} installed before the block {is} still in use. Restart \
+                 what holds {it}, or reboot the node. In use in: {}",
+                keys(in_use),
+                scan.holders.join("; ")
             );
         }
     }
-    let (mode, done) = match mode {
-        MODE_AUDIT => ("audit mode, NOT protected", "logged"),
-        MODE_ENFORCE => ("protected", "refused"),
-        other => return Err(anyhow!("unknown mode {other}")),
+    let exempted = if exempting {
+        format!(", and {} let through for host root,", requests(host_root))
+    } else {
+        String::new()
     };
-    println!("{mode}: {attempts} kTLS requests {done} since the block was installed, self-test included");
+    match mode {
+        MODE_AUDIT => println!(
+            "audit mode, NOT protected: {} logged since the block was installed, self-test \
+             included",
+            requests(all)
+        ),
+        MODE_ENFORCE => println!(
+            "protected: {} refused{exempted} since the block was installed, self-test included",
+            requests(all - host_root)
+        ),
+        other => bail!("unknown mode {other}"),
+    }
     Ok(())
 }
 
@@ -801,8 +1028,11 @@ fn mode_name(mode: u32) -> &'static str {
 }
 
 fn unload() -> Result<()> {
-    // Best effort: outside a pod, /tmp may not be writable or may be shared.
-    let _ = fs::write(UNLOADED, b"");
+    // Only in a pod, whose /tmp is its own: on a host, the marker would keep
+    // `run` from ever installing the block again.
+    if let Some(uid) = pod_uid() {
+        fs::write(UNLOADED, uid).with_context(|| format!("writing {UNLOADED}"))?;
+    }
     remove_block()?;
     // The kernel detaches the program shortly after the last reference goes,
     // which on some kernels takes a moment.

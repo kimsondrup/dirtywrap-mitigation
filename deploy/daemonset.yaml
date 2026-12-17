@@ -29,6 +29,14 @@
 # Requests are then logged but allowed: the nodes are NOT protected, though the pods
 # are Ready.
 #
+# NFS and NVMe/TCP over TLS need kTLS: tlshd sets it up for them as root. Off by
+# default and the least tested part: only for nodes that really need them. To let
+# them work, set the pod label dirtywrap/allow-host-root to "true": processes with
+# every capability on the host may then set up kTLS. They could remove the block
+# anyway. Root in a container that is not privileged, or in a user namespace, is still
+# refused. To see where it is on:
+#   kubectl -n kube-system get pods -l dirtywrap/allow-host-root=true -o wide
+#
 # The block is pinned in the host's /sys/fs/bpf and stays when the pod or DaemonSet is
 # deleted, until the node reboots. A new pod replaces it without a gap. To remove it,
 # once the nodes run a fixed kernel (unload also stops the pod from installing the block
@@ -61,6 +69,9 @@ spec:
     metadata:
       labels:
         app: dirtywrap-ebpf
+        # "true" lets processes with every capability on the host set up kTLS, for
+        # NFS and NVMe/TCP over TLS. Read by the loader through ALLOW_HOST_ROOT.
+        dirtywrap/allow-host-root: "false"
     spec:
       # Host PIDs, so the log's pid is the one seen on the node, and so the start-up
       # check can read every pod's kTLS counters.
@@ -93,11 +104,21 @@ spec:
               value: /host/pod-logs
             - name: CONTAINER_LOGS
               value: /host/container-logs
+            - name: ALLOW_HOST_ROOT
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['dirtywrap/allow-host-root']
+            # For `dirtywrap unload`, which keeps this pod from installing the block
+            # again.
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           readinessProbe:
             exec:
               command: ["/dirtywrap", "status"]
             initialDelaySeconds: 2
-            periodSeconds: 30
+            periodSeconds: 10
             timeoutSeconds: 5
             # NotReady on the first failure: an unloaded block leaves the node exposed.
             failureThreshold: 1

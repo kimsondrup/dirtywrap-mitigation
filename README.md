@@ -29,7 +29,8 @@ depend on `tls`, such as the Mellanox driver behind Azure Accelerated Networking
 
 OpenSSL and GnuTLS, when set up to use kTLS, fall back to ordinary userspace TLS; most
 other TLS libraries, such as those of Go, Java and Node.js, never use kTLS. Kernel
-features that need kTLS, such as NFS or NVMe/TCP over TLS, fail instead.
+features that need kTLS, such as NFS or NVMe/TCP over TLS, fail instead, unless you let
+host root through (see [NFS and NVMe/TCP over TLS](#nfs-and-nvmetcp-over-tls)).
 
 ## Requirements
 
@@ -67,13 +68,48 @@ To find kTLS users before blocking them, start in audit mode: set the container'
 `["/dirtywrap", "status", "--audit"]`. Requests are then logged but allowed, so the nodes
 are **not protected**, though the pods are Ready.
 
+### NFS and NVMe/TCP over TLS
+
+> **Off by default, and the least tested part of this project.** It is here so that
+> nodes that really need NFS or NVMe/TCP over TLS are not left without a mitigation.
+> If you don't use them, leave it off.
+
+The kernel hands the TLS handshake for NFS and NVMe/TCP over TLS to `tlshd`, which sets up
+kTLS on the socket as root. The block refuses that, so such mounts and connections fail.
+To let them work, set the pod template's label `dirtywrap/allow-host-root` to `"true"`.
+Processes with every capability in the host's user namespace may then set up kTLS: root
+on the host, and privileged containers. These could remove the block anyway. Still
+refused: root in a container that is not privileged, root in a user namespace (which
+has every capability only inside it), and root that has dropped any capability.
+
+The label is read through the Downward API, so it shows where the exemption is on:
+
+```sh
+kubectl -n kube-system get pods -l dirtywrap/allow-host-root=true -o wide
+```
+
+To turn it on for some nodes only, run a second copy of the DaemonSet under another
+name, with the label set to `"true"` and a `nodeSelector` for those nodes, and keep the
+first copy off them with its node affinity.
+
+kTLS keys that host root installs don't count against readiness, and their requests are
+logged as `EXEMPT`. If the loader cannot set the exemption up on a kernel, it logs a
+`WARNING` and refuses host root like every other process.
+
+The exemption has two gaps, both of which need root's help: a socket that host root set
+up kTLS on stays usable when root passes it to another process, or another process
+inherits it; and requests on an io_uring ring that host root created run with root's
+credentials, also when another process uses the ring.
+
 ## Limits
 
 - **Until the pod has started, the node is unprotected:** after a reboot, and on a new
   node, workloads can start before the block is installed. kTLS set up in that window
   keeps working until its sockets are closed; until then, the pod logs a `WARNING` that
-  names what holds them, and stays NotReady. To close the window, give new nodes a taint
-  that is removed once this pod is Ready.
+  names what holds them, and stays NotReady. The check finds network namespaces through
+  their processes, so it misses a socket kept in a namespace that no process is in any
+  more, for example one passed out of a short-lived container. To close the window, give
+  new nodes a taint that is removed once this pod is Ready.
 - **Every `TCP_ULP` request is refused,** not only `tls`, as the hook does not see the
   ULP's name. That also stops other ULPs, such as `espintcp` (IPsec over TCP) and `smc`.
 - **Root on the node can remove the block,** as it can any other protection. It stops
@@ -82,7 +118,8 @@ are **not protected**, though the pods are Ready.
 ## Remove
 
 Once the nodes run a fixed kernel, remove the block from each node, then delete the
-DaemonSet. `unload` also stops the pod from installing the block again if it restarts.
+DaemonSet. In a pod, `unload` also stops that pod from installing the block again if
+it restarts.
 
 ```sh
 for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
@@ -97,14 +134,17 @@ going back to version 0.1.0, remove the block this way.
 ## The loader
 
 ```
-dirtywrap run [--audit]     install the block, self-test, report past kTLS use, then
+dirtywrap run [--audit] [--allow-host-root]
+                            install the block, self-test, report past kTLS use, then
                             log kTLS requests. --audit logs them without refusing them.
+                            --allow-host-root (or ALLOW_HOST_ROOT=true) lets processes
+                            with every capability on the host through.
 dirtywrap status [--audit]  exit 0 only if the block is installed, verified, and in the
                             given mode, and in enforce mode no kTLS set up before it is
                             still in use (for the readiness probe)
 dirtywrap scan              report the network namespaces that have used kTLS
-dirtywrap unload            remove the block, and keep `run` from installing it again in
-                            this container
+dirtywrap unload            remove the block, and in a pod (POD_UID set), keep `run` from
+                            installing it again in that pod
 ```
 
 The block is pinned in `/sys/fs/bpf/dirtywrap` and stays when the loader or its pod
@@ -133,10 +173,10 @@ RESULT: partly protected: kTLS requests are refused for every process on this no
 Past kTLS use on this node (checked the host's and 5 other network namespaces):
   host (the node's own processes and hostNetwork pods): 2 kTLS keys installed so far, 0 in use now
   pod=default/ktls-holder: 1 kTLS key installed so far, 1 in use now
-WARNING: 1 kTLS key installed before the block is still in use, so kTLS keeps working on those sockets, and this pod stays NotReady until they are closed. Restart what holds them (pod=default/ktls-holder), or reboot the node.
-Logging kTLS requests; repeats from one container are summed up at most once a minute
+WARNING: 1 kTLS key installed before the block is still in use, so kTLS keeps working on its sockets, and this pod stays NotReady until they are closed. Restart what holds it, or reboot the node. In use in: pod=default/ktls-holder
+Logging kTLS requests; repeats from one container are summed up once a minute
 BLOCKED  host cgroup=/user.slice/user-0.slice/session-104.scope  process=t64 pid=53586 uid=0 option=TCP_ULP
-BLOCKED  host cgroup=/user.slice/user-0.slice/session-104.scope  2817 more requests in the last minute
+BLOCKED  host cgroup=/user.slice/user-0.slice/session-104.scope  2817 more requests in the last minute, from t64
 RESULT: protected: the kTLS keys installed before the block are no longer in use
 BLOCKED  pod=default/poc container=poc  process=python3 pid=65998 uid=65534 option=TCP_ULP
 ```
@@ -148,6 +188,22 @@ with the second `RESULT` line. On a node where nothing holds kTLS, the start is:
 RESULT: protected: kTLS requests are refused for every process on this node
 Past kTLS use on this node: none (checked the host's and 20 other network namespaces)
 ```
+
+With `dirtywrap/allow-host-root` set to `"true"`, on a node with an NFS over TLS mount:
+
+```
+RESULT: protected: kTLS requests are refused for every process on this node but host root (allow-host-root: processes with every capability on the host)
+Past kTLS use on this node (checked the host's and 7 other network namespaces):
+  host (the node's own processes and hostNetwork pods): 6 kTLS keys installed so far, 4 in use now
+  (4 kTLS keys in use now came from host root, which is allowed)
+Logging kTLS requests; repeats from one container are summed up once a minute
+EXEMPT  host cgroup=/system.slice/tlshd.service  process=tlshd pid=79081 uid=0 option=TCP_ULP
+BLOCKED  pod=default/root-plain container=t  process=t64 pid=79459 uid=0 option=TCP_ULP
+EXEMPT  pod=default/root-privileged container=t  process=t64 pid=79458 uid=0 option=TCP_ULP
+```
+
+The block covers the node's own processes too, not only pods: they are logged with
+their host cgroup, such as a systemd service or a login session.
 
 The pod's namespace and name, and the container's name, come from the kubelet's log file
 names, as log collectors such as Fluent Bit get them, so the loader needs no access to
@@ -207,6 +263,14 @@ For an image from `main`, use `@refs/heads/main$` at the end of the identity ins
   mean unloading that driver too, and slower networking.
 - **Rocky Linux 8.10 (kernel 4.18.0-553):** `bpf` is among its LSMs by default. The
   block, its replacement, logging and `unload` worked as on Ubuntu.
+- **NFS over TLS (Ubuntu 24.04, tlshd from ktls-utils 0.9):** without the exemption, the
+  mount failed with `access denied by server`, and `tlshd` was logged as refused. With
+  it, the mount worked and the data checked out; the pod stayed Ready with NFS's kTLS
+  keys in use, also after the pod was replaced, and their record was cleared on unmount.
+  Root in a pod that is not privileged, root in a user namespace, root without
+  `CAP_SYS_MODULE`, and unprivileged users were still refused, as was the proof of
+  concept. On Rocky Linux 8, without NFS, host root was let through and the others were
+  refused.
 
 ## License
 
