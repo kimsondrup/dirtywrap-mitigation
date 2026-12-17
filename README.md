@@ -46,6 +46,20 @@ host root through (see [NFS and NVMe/TCP over TLS](#nfs-and-nvmetcp-over-tls)).
 A cgroup `setsockopt` program would not need `bpf` in the LSMs, but the kernel skips those
 programs for 32-bit callers, so it does not protect a node that runs 32-bit programs.
 
+## Limits
+
+- **Until the pod has started, the node is unprotected:** after a reboot, and on a new
+  node, workloads can start before the block is installed. kTLS set up in that window
+  keeps working until its sockets are closed; until then, the pod logs a `WARNING` that
+  names what holds them, and stays NotReady. The check finds network namespaces through
+  their processes, so it misses a socket kept in a namespace that no process is in any
+  more, for example one passed out of a short-lived container. To close the window, give
+  new nodes a taint that is removed once this pod is Ready.
+- **Every `TCP_ULP` request is refused,** not only `tls`, as the hook does not see the
+  ULP's name. That also stops other ULPs, such as `espintcp` (IPsec over TCP) and `smc`.
+- **Root on the node can remove the block,** as it can any other protection. It stops
+  unprivileged users and containers that are not privileged.
+
 ## Deploy
 
 ```sh
@@ -68,126 +82,7 @@ To find kTLS users before blocking them, start in audit mode: set the container'
 `["/dirtywrap", "status", "--audit"]`. Requests are then logged but allowed, so the nodes
 are **not protected**, though the pods are Ready.
 
-### NFS and NVMe/TCP over TLS
-
-> **Off by default, and the least tested part of this project.** It is here so that
-> nodes that really need NFS or NVMe/TCP over TLS are not left without a mitigation.
-> If you don't use them, leave it off.
-
-The kernel hands the TLS handshake for NFS and NVMe/TCP over TLS to `tlshd`, which sets up
-kTLS on the socket as root. The block refuses that, so such mounts and connections fail.
-To let them work, set the pod template's label `dirtywrap/allow-host-root` to `"true"`.
-Processes with every capability in the host's user namespace may then set up kTLS: root
-on the host, and privileged containers. These could remove the block anyway. Still
-refused: root in a container that is not privileged, root in a user namespace (which
-has every capability only inside it), and root that has dropped any capability.
-
-The label is read through the Downward API, so it shows where the exemption is on:
-
-```sh
-kubectl -n kube-system get pods -l dirtywrap/allow-host-root=true -o wide
-```
-
-To turn it on for some nodes only, run a second copy of the DaemonSet under another
-name, with the label set to `"true"` and a `nodeSelector` for those nodes, and keep the
-first copy off them with its node affinity.
-
-kTLS keys that host root installs don't count against readiness, and their requests are
-logged as `EXEMPT`. If the loader cannot set the exemption up on a kernel, it logs a
-`WARNING` and refuses host root like every other process.
-
-The exemption has two gaps, both of which need root's help: a socket that host root set
-up kTLS on stays usable when root passes it to another process, or another process
-inherits it; and requests on an io_uring ring that host root created run with root's
-credentials, also when another process uses the ring.
-
-## Limits
-
-- **Until the pod has started, the node is unprotected:** after a reboot, and on a new
-  node, workloads can start before the block is installed. kTLS set up in that window
-  keeps working until its sockets are closed; until then, the pod logs a `WARNING` that
-  names what holds them, and stays NotReady. The check finds network namespaces through
-  their processes, so it misses a socket kept in a namespace that no process is in any
-  more, for example one passed out of a short-lived container. To close the window, give
-  new nodes a taint that is removed once this pod is Ready.
-- **Every `TCP_ULP` request is refused,** not only `tls`, as the hook does not see the
-  ULP's name. That also stops other ULPs, such as `espintcp` (IPsec over TCP) and `smc`.
-- **Root on the node can remove the block,** as it can any other protection. It stops
-  unprivileged users and containers that are not privileged.
-
-## Remove
-
-Remove the block once every node runs a fixed kernel. Nothing is installed on the
-node's disk: the block lives in the kernel, pinned in `/sys/fs/bpf/dirtywrap`, so a
-reboot also clears it. Deleting the DaemonSet does not.
-
-1. Remove the block from every node, while the pods still exist:
-
-   ```sh
-   for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
-     kubectl -n kube-system exec "$p" -- /dirtywrap unload
-   done
-   ```
-
-   On each node, `unload` deletes the pins, which detaches the program, then checks
-   that kTLS requests are allowed again. It prints `Removed the block from
-   /sys/fs/bpf/dirtywrap`, or fails if the kernel still refuses requests 5 seconds
-   later. The pod then turns NotReady, and if its container restarts, it does not
-   install the block again.
-
-2. Check that it is gone. The readiness check now fails on every pod:
-
-   ```sh
-   for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
-     kubectl -n kube-system exec "$p" -- /dirtywrap status
-   done
-   ```
-
-   Each should print `ERROR: the block is not loaded: ...`.
-
-3. Delete the DaemonSet:
-
-   ```sh
-   kubectl delete -f deploy/daemonset.yaml
-   ```
-
-If you deleted the DaemonSet first, the block stays on each node until it reboots or is
-replaced. To remove it without a reboot, apply the DaemonSet again and follow the steps
-above: the new pods take over the pinned block, so `unload` can remove it.
-
-To remove it from one node only, run `unload` in that node's pod, and keep the DaemonSet
-off the node with its node affinity before you replace the pod; otherwise a new pod
-installs it again.
-
-Outside Kubernetes, run `dirtywrap unload` as root on the host.
-
-Before going back to version 0.1.0, remove the block this way.
-
-## The loader
-
-```
-dirtywrap run [--audit] [--allow-host-root]
-                            install the block, self-test, report past kTLS use, then
-                            log kTLS requests. --audit logs them without refusing them.
-                            --allow-host-root (or ALLOW_HOST_ROOT=true) lets processes
-                            with every capability on the host through.
-dirtywrap status [--audit]  exit 0 only if the block is installed, verified, and in the
-                            given mode, and in enforce mode no kTLS set up before it is
-                            still in use (for the readiness probe)
-dirtywrap scan              report the network namespaces that have used kTLS
-dirtywrap unload            remove the block, and in a pod (POD_UID set), keep `run` from
-                            installing it again in that pod
-```
-
-The block is pinned in `/sys/fs/bpf/dirtywrap` and stays when the loader or its pod
-stops, until `unload` or a reboot. A new loader, such as a new version of the pod,
-attaches and tests its own copy before it replaces the pinned one, so there is no gap,
-and a copy that fails its test leaves the old one in place.
-
-The self-test makes a request the kernel would reject anyway (`TCP_ULP` with an empty
-name), so it never loads or uses `tls`.
-
-### Log
+## Log
 
 At start, the loader reports which network namespaces on the node have used kTLS, from
 the counters the kernel keeps for each (`/proc/<pid>/net/tls_stat`): the host's, which
@@ -256,36 +151,86 @@ loader finds the pod from the process instead of its cgroup, so this also applie
 process that exits that soon. If requests come faster than the loader can log them, it
 logs how many it missed.
 
-## Build
+## Remove
 
-CI builds the image for linux/amd64 and linux/arm64 for pull requests, pushes to `main`
-and version tags. It publishes the last two to `ghcr.io/kimsondrup/dirtywrap-mitigation`:
-from `main` as `:main` and `:sha-<commit>`, and from version tags such as `1.2.3` as
-`:1.2.3`. To build by hand:
+Remove the block once every node runs a fixed kernel. Nothing is installed on the
+node's disk: the block lives in the kernel, pinned in `/sys/fs/bpf/dirtywrap`, so a
+reboot also clears it. Deleting the DaemonSet does not.
+
+1. Remove the block from every node, while the pods still exist:
+
+   ```sh
+   for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
+     kubectl -n kube-system exec "$p" -- /dirtywrap unload
+   done
+   ```
+
+   On each node, `unload` deletes the pins, which detaches the program, then checks
+   that kTLS requests are allowed again. It prints `Removed the block from
+   /sys/fs/bpf/dirtywrap`, or fails if the kernel still refuses requests 5 seconds
+   later. The pod then turns NotReady, and if its container restarts, it does not
+   install the block again.
+
+2. Check that it is gone. The readiness check now fails on every pod:
+
+   ```sh
+   for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
+     kubectl -n kube-system exec "$p" -- /dirtywrap status
+   done
+   ```
+
+   Each should print `ERROR: the block is not loaded: ...`.
+
+3. Delete the DaemonSet:
+
+   ```sh
+   kubectl delete -f deploy/daemonset.yaml
+   ```
+
+If you deleted the DaemonSet first, the block stays on each node until it reboots or is
+replaced. To remove it without a reboot, apply the DaemonSet again and follow the steps
+above: the new pods take over the pinned block, so `unload` can remove it.
+
+To remove it from one node only, run `unload` in that node's pod, and keep the DaemonSet
+off the node with its node affinity before you replace the pod; otherwise a new pod
+installs it again.
+
+Outside Kubernetes, run `dirtywrap unload` as root on the host.
+
+Before going back to version 0.1.0, remove the block this way.
+
+## NFS and NVMe/TCP over TLS
+
+> **Off by default, and the least tested part of this project.** It is here so that
+> nodes that really need NFS or NVMe/TCP over TLS are not left without a mitigation.
+> If you don't use them, leave it off.
+
+The kernel hands the TLS handshake for NFS and NVMe/TCP over TLS to `tlshd`, which sets up
+kTLS on the socket as root. The block refuses that, so such mounts and connections fail.
+To let them work, set the pod template's label `dirtywrap/allow-host-root` to `"true"`.
+Processes with every capability in the host's user namespace may then set up kTLS: root
+on the host, and privileged containers. These could remove the block anyway. Still
+refused: root in a container that is not privileged, root in a user namespace (which
+has every capability only inside it), and root that has dropped any capability.
+
+The label is read through the Downward API, so it shows where the exemption is on:
 
 ```sh
-docker build -t dirtywrap .
-docker buildx build --platform linux/amd64,linux/arm64 .
+kubectl -n kube-system get pods -l dirtywrap/allow-host-root=true -o wide
 ```
 
-The Dockerfile pins the Rust toolchains, including the dated nightly that compiles the
-eBPF program, and checks bpf-linker's checksum. Without Docker: Rust stable and nightly
-(with `rust-src`), and [bpf-linker](https://github.com/aya-rs/bpf-linker#installation),
-then `cargo build --release`.
+To turn it on for some nodes only, run a second copy of the DaemonSet under another
+name, with the label set to `"true"` and a `nodeSelector` for those nodes, and keep the
+first copy off them with its node affinity.
 
-### Verify an image
+kTLS keys that host root installs don't count against readiness, and their requests are
+logged as `EXEMPT`. If the loader cannot set the exemption up on a kernel, it logs a
+`WARNING` and refuses host root like every other process.
 
-CI signs each published image with [cosign](https://github.com/sigstore/cosign), keyless:
-the signature is tied to this repository's workflow and recorded in Sigstore's public
-transparency log. To check that a release was built here, with cosign 3:
-
-```sh
-cosign verify ghcr.io/kimsondrup/dirtywrap-mitigation:<version> \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github\.com/kimsondrup/dirtywrap-mitigation/\.github/workflows/image\.yml@refs/tags/[0-9]+\.[0-9]+\.[0-9]+$'
-```
-
-For an image from `main`, use `@refs/heads/main$` at the end of the identity instead.
+The exemption has two gaps, both of which need root's help: a socket that host root set
+up kTLS on stays usable when root passes it to another process, or another process
+inherits it; and requests on an io_uring ring that host root created run with root's
+credentials, also when another process uses the ring.
 
 ## Tested
 
@@ -308,6 +253,13 @@ For an image from `main`, use `@refs/heads/main$` at the end of the identity ins
   attempts were refused, and its extensions kept reporting success.
 - **Removal:** the steps in [Remove](#remove), followed on AKS, removed the block, and
   kTLS was allowed again.
+- **arm64, Ubuntu 24.04 (kernel 6.8.0-155-generic, Hetzner CAX11), with the public
+  proof of concept:** root from an unprivileged user without the block, `Operation not
+  permitted` with it, on the host and in a pod. `TCP_ULP` was refused for root and an
+  unprivileged user, from 64-bit and 32-bit (Arm) programs and through io_uring. Before
+  `bpf` was enabled, the pod stayed NotReady and reported that it was not protected.
+  With the exemption on, host root and a privileged pod were let through, and the
+  others were refused.
 - **Rocky Linux 8.10 (kernel 4.18.0-553):** `bpf` is among its LSMs by default. The
   block, its replacement, logging and `unload` worked as on Ubuntu.
 - **NFS over TLS (Ubuntu 24.04, tlshd from ktls-utils 0.9):** without the exemption, the
@@ -318,6 +270,61 @@ For an image from `main`, use `@refs/heads/main$` at the end of the identity ins
   `CAP_SYS_MODULE`, and unprivileged users were still refused, as was the proof of
   concept. On Rocky Linux 8, without NFS, host root was let through and the others were
   refused.
+
+## Verify an image
+
+CI signs each published image with [cosign](https://github.com/sigstore/cosign), keyless:
+the signature is tied to this repository's workflow and recorded in Sigstore's public
+transparency log. To check that a release was built here, with cosign 3:
+
+```sh
+cosign verify ghcr.io/kimsondrup/dirtywrap-mitigation:<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/kimsondrup/dirtywrap-mitigation/\.github/workflows/image\.yml@refs/tags/[0-9]+\.[0-9]+\.[0-9]+$'
+```
+
+For an image from `main`, use `@refs/heads/main$` at the end of the identity instead.
+
+## The loader
+
+```
+dirtywrap run [--audit] [--allow-host-root]
+                            install the block, self-test, report past kTLS use, then
+                            log kTLS requests. --audit logs them without refusing them.
+                            --allow-host-root (or ALLOW_HOST_ROOT=true) lets processes
+                            with every capability on the host through.
+dirtywrap status [--audit]  exit 0 only if the block is installed, verified, and in the
+                            given mode, and in enforce mode no kTLS set up before it is
+                            still in use (for the readiness probe)
+dirtywrap scan              report the network namespaces that have used kTLS
+dirtywrap unload            remove the block, and in a pod (POD_UID set), keep `run` from
+                            installing it again in that pod
+```
+
+The block is pinned in `/sys/fs/bpf/dirtywrap` and stays when the loader or its pod
+stops, until `unload` or a reboot. A new loader, such as a new version of the pod,
+attaches and tests its own copy before it replaces the pinned one, so there is no gap,
+and a copy that fails its test leaves the old one in place.
+
+The self-test makes a request the kernel would reject anyway (`TCP_ULP` with an empty
+name), so it never loads or uses `tls`.
+
+## Build
+
+CI builds the image for linux/amd64 and linux/arm64 for pull requests, pushes to `main`
+and version tags. It publishes the last two to `ghcr.io/kimsondrup/dirtywrap-mitigation`:
+from `main` as `:main` and `:sha-<commit>`, and from version tags such as `1.2.3` as
+`:1.2.3`. To build by hand:
+
+```sh
+docker build -t dirtywrap .
+docker buildx build --platform linux/amd64,linux/arm64 .
+```
+
+The Dockerfile pins the Rust toolchains, including the dated nightly that compiles the
+eBPF program, and checks bpf-linker's checksum. Without Docker: Rust stable and nightly
+(with `rust-src`), and [bpf-linker](https://github.com/aya-rs/bpf-linker#installation),
+then `cargo build --release`.
 
 ## License
 
