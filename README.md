@@ -5,8 +5,9 @@ which lets any local user, or any container, become root through the kernel's TL
 module (kTLS). It blocks kTLS on Kubernetes nodes with an eBPF program until they run a
 fixed kernel (6.1.195, 6.6.165, 6.12.122, 6.18.68, 7.3.9, 7.4-rc6, or a distro backport).
 
-Not on Kubernetes? [dirtywrap-guard](https://github.com/mattmix/dirtywrap-guard) applies
-the same kind of block to a single host as a systemd service.
+Not on Kubernetes? [dirtywrap-guard](https://github.com/mattmix/dirtywrap-guard), a
+separate project, aims to apply the same kind of block to a single host as a systemd
+service. I'm not involved in it, so I can't make any promises about it.
 
 ## How it works
 
