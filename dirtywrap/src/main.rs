@@ -445,10 +445,39 @@ fn env_path(name: &str, default: &str) -> PathBuf {
 /// Names the pod and container, or the host cgroup, of a cgroup ID.
 fn label_for_cgroup_id(id: u64) -> String {
     let root = env_path("CGROUP_ROOT", "/sys/fs/cgroup");
-    match cgroup_path(&root, id) {
+    match cgroup_path_by_handle(&root, id).or_else(|| cgroup_path(&root, id)) {
         Some(path) => label_for_cgroup(&path, true),
         None => format!("cgroup-id={id} (not found)"),
     }
+}
+
+/// Opens the cgroup with ID `id` and returns its path relative to `root`, the
+/// cgroup v2 mount: since kernel 5.5, a cgroup's ID is also the file handle
+/// of its directory.
+fn cgroup_path_by_handle(root: &Path, id: u64) -> Option<String> {
+    #[repr(C)]
+    struct Handle {
+        bytes: u32,
+        kind: i32,
+        id: u64,
+    }
+    const FILEID_KERNFS: i32 = 0xfe;
+    let mount = fs::File::open(root).ok()?;
+    let mut handle = Handle { bytes: 8, kind: FILEID_KERNFS, id };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_by_handle_at,
+            mount.as_raw_fd(),
+            &mut handle as *mut Handle,
+            libc::O_PATH | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let path = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()?;
+    Some(format!("/{}", path.strip_prefix(root).ok()?.display()))
 }
 
 /// Finds the cgroup whose directory has inode number `id`, which on cgroup v2
@@ -491,7 +520,10 @@ fn label_for_cgroup(cgroup: &str, with_container: bool) -> String {
             .collect();
         return format!("host cgroup={}", if path.is_empty() { "/" } else { &path });
     };
-    let pod = find_log_name(&env_path("POD_LOGS", "/var/log/pods"), &format!("_{pod_uid}"))
+    let pod_logs = env_path("POD_LOGS", "/var/log/pods");
+    let pod_dir = find_log_name(&pod_logs, &format!("_{pod_uid}"));
+    let pod = pod_dir
+        .as_deref()
         .and_then(|name| {
             let mut parts = name.split('_');
             Some(format!("pod={}/{}", parts.next()?, parts.next()?))
@@ -507,9 +539,21 @@ fn label_for_cgroup(cgroup: &str, with_container: bool) -> String {
         let name = find_log_name(&dir, &suffix)?;
         Some(name.strip_suffix(&suffix)?.rsplit('_').next()?.to_string())
     };
+    // The kubelet makes a log directory for each of the pod's containers before
+    // starting it, so with only one, that is the container.
+    let only = || {
+        let dir = pod_logs.join(pod_dir.as_deref()?);
+        let mut names = fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok());
+        let name = names.next()?;
+        names.next().is_none().then_some(name)
+    };
     // The kubelet links a container's log just after starting it, so a request
     // the container makes at once can come first: give it half a second.
-    let mut name = find();
+    let mut name = find().or_else(only);
     for _ in 0..10 {
         if name.is_some() {
             break;
@@ -528,6 +572,10 @@ fn label_for_cgroup(cgroup: &str, with_container: bool) -> String {
 ///   systemd:  /kubepods.slice/kubepods-burstable.slice/
 ///             kubepods-burstable-pod<UID, _ for ->.slice/cri-containerd-<ID>.scope
 ///   cgroupfs: /kubepods/burstable/pod<UID>/<ID>
+/// With the kubelet on the systemd driver and the runtime on cgroupfs, the
+/// container's cgroup is "<pod slice>:cri-containerd:<ID>", read here as
+/// "<pod slice>/cri-containerd-<ID>". kind puts all of it below
+/// /kubelet.slice/kubelet-kubepods.slice or /kubelet/kubepods.
 /// Seen from another cgroup namespace, the path starts with "..", and then may
 /// start below kubepods. The path has to start with the kubelet's cgroups, so
 /// that cgroups named like them deeper down, such as in a systemd user's
@@ -535,11 +583,18 @@ fn label_for_cgroup(cgroup: &str, with_container: bool) -> String {
 /// container from the cgroup right below it: deeper cgroups belong to whatever
 /// runs inside the container, which could name them after another pod.
 fn pod_ids(cgroup: &str) -> (Option<String>, Option<String>) {
-    let parts: Vec<&str> = cgroup.split('/').filter(|p| !p.is_empty()).collect();
-    let start = parts.iter().position(|p| *p != "..").unwrap_or(parts.len());
-    match parts.get(start) {
-        Some(p) if p.starts_with("kubepods") => {}
-        Some(p) if start > 0 && (*p == "burstable" || *p == "besteffort" || p.starts_with("pod")) => {}
+    let parts: Vec<String> = cgroup
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .flat_map(|p| match p.splitn(3, ':').collect::<Vec<_>>()[..] {
+            [slice, prefix, id] => vec![slice.to_string(), format!("{prefix}-{id}")],
+            _ => vec![p.to_string()],
+        })
+        .collect();
+    let start = parts.iter().position(|p| p != "..").unwrap_or(parts.len());
+    match parts.get(start).map(String::as_str) {
+        Some(p) if p.starts_with("kubepods") || p.starts_with("kubelet") => {}
+        Some(p) if start > 0 && (p == "burstable" || p == "besteffort" || p.starts_with("pod")) => {}
         _ => return (None, None),
     }
     for (i, part) in parts.iter().enumerate().skip(start) {
@@ -804,6 +859,26 @@ mod tests {
         assert_eq!(ids(&format!("/kubepods/besteffort/pod{UID}/{CID}")), (Some(UID.into()), Some(CID.into())));
         assert_eq!(ids(&format!("/kubepods/pod{UID}/{CID}")), (Some(UID.into()), Some(CID.into())));
         assert_eq!(ids(&format!("/kubepods/burstable/pod{UID}")), (Some(UID.into()), None));
+    }
+
+    #[test]
+    fn mixed_cgroup_drivers() {
+        let u = UID.replace('-', "_");
+        let path = format!("/kubepods-burstable-pod{u}.slice:cri-containerd:{CID}");
+        assert_eq!(ids(&path), (Some(UID.into()), Some(CID.into())));
+        let path = format!("/kubepods.slice/kubepods-pod{u}.slice:cri-containerd:{CID}");
+        assert_eq!(ids(&path), (Some(UID.into()), Some(CID.into())));
+    }
+
+    #[test]
+    fn kind() {
+        let u = UID.replace('-', "_");
+        let path = format!(
+            "/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/\
+             kubelet-kubepods-besteffort-pod{u}.slice/cri-containerd-{CID}.scope"
+        );
+        assert_eq!(ids(&path), (Some(UID.into()), Some(CID.into())));
+        assert_eq!(ids(&format!("/kubelet/kubepods/burstable/pod{UID}/{CID}")), (Some(UID.into()), Some(CID.into())));
     }
 
     #[test]
