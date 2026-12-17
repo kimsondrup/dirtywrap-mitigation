@@ -22,7 +22,9 @@
 #   kubectl -n kube-system logs -l app=dirtywrap-ebpf --prefix --tail=-1
 # At start, each pod logs which pods have used kTLS so far. Then it logs each kTLS
 # request, with the pod, namespace and container that made it. Nothing on most nodes
-# uses kTLS, so any such line is worth a look.
+# uses kTLS, so any such line is worth a look; on AKS, lines for the Azure VM agent
+# (host cgroup=/azure.slice/walinuxagent.service) are expected: it falls back to
+# ordinary TLS.
 #
 # To find kTLS users before blocking them, use audit mode: set args to
 # ["run", "--audit"] and the probe's command to ["/dirtywrap", "status", "--audit"].
@@ -39,8 +41,10 @@
 #
 # The block is pinned in the host's /sys/fs/bpf and stays when the pod or DaemonSet is
 # deleted, until the node reboots. A new pod replaces it without a gap. To remove it,
-# once the nodes run a fixed kernel (unload also stops the pod from installing the block
-# again if it restarts):
+# once the nodes run a fixed kernel: unload it from every node while the pods exist,
+# check that status says "the block is not loaded", then delete the DaemonSet (see the
+# README's Remove section). unload also stops the pod from installing the block again
+# if its container restarts.
 #   for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
 #     kubectl -n kube-system exec "$p" -- /dirtywrap unload; done
 #   kubectl delete -f daemonset.yaml

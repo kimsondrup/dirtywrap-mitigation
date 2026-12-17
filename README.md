@@ -117,19 +117,51 @@ credentials, also when another process uses the ring.
 
 ## Remove
 
-Once the nodes run a fixed kernel, remove the block from each node, then delete the
-DaemonSet. In a pod, `unload` also stops that pod from installing the block again if
-it restarts.
+Remove the block once every node runs a fixed kernel. Nothing is installed on the
+node's disk: the block lives in the kernel, pinned in `/sys/fs/bpf/dirtywrap`, so a
+reboot also clears it. Deleting the DaemonSet does not.
 
-```sh
-for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
-  kubectl -n kube-system exec "$p" -- /dirtywrap unload
-done
-kubectl delete -f deploy/daemonset.yaml
-```
+1. Remove the block from every node, while the pods still exist:
 
-Deleting the DaemonSet alone leaves the block in place until each node reboots. Before
-going back to version 0.1.0, remove the block this way.
+   ```sh
+   for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
+     kubectl -n kube-system exec "$p" -- /dirtywrap unload
+   done
+   ```
+
+   On each node, `unload` deletes the pins, which detaches the program, then checks
+   that kTLS requests are allowed again. It prints `Removed the block from
+   /sys/fs/bpf/dirtywrap`, or fails if the kernel still refuses requests 5 seconds
+   later. The pod then turns NotReady, and if its container restarts, it does not
+   install the block again.
+
+2. Check that it is gone. The readiness check now fails on every pod:
+
+   ```sh
+   for p in $(kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o name); do
+     kubectl -n kube-system exec "$p" -- /dirtywrap status
+   done
+   ```
+
+   Each should print `ERROR: the block is not loaded: ...`.
+
+3. Delete the DaemonSet:
+
+   ```sh
+   kubectl delete -f deploy/daemonset.yaml
+   ```
+
+If you deleted the DaemonSet first, the block stays on each node until it reboots or is
+replaced. To remove it without a reboot, apply the DaemonSet again and follow the steps
+above: the new pods take over the pinned block, so `unload` can remove it.
+
+To remove it from one node only, run `unload` in that node's pod, and keep the DaemonSet
+off the node with its node affinity before you replace the pod; otherwise a new pod
+installs it again.
+
+Outside Kubernetes, run `dirtywrap unload` as root on the host.
+
+Before going back to version 0.1.0, remove the block this way.
 
 ## The loader
 
@@ -205,6 +237,14 @@ EXEMPT  pod=default/root-privileged container=t  process=t64 pid=79458 uid=0 opt
 The block covers the node's own processes too, not only pods: they are logged with
 their host cgroup, such as a systemd service or a login session.
 
+On AKS nodes, the Azure VM agent tries kTLS now and then, and is refused. It falls back to
+ordinary TLS and keeps working, so these lines are expected:
+
+```
+BLOCKED  host cgroup=/azure.slice/walinuxagent.service  process=python3 pid=1728 uid=0 option=TCP_ULP
+BLOCKED  host cgroup=/azure.slice/walinuxagent.service  3 more requests in the last minute, from python3
+```
+
 The pod's namespace and name, and the container's name, come from the kubelet's log file
 names, as log collectors such as Fluent Bit get them, so the loader needs no access to
 the Kubernetes API. Where those are missing, it logs the pod UID and container ID from
@@ -261,6 +301,13 @@ For an image from `main`, use `@refs/heads/main$` at the end of the identity ins
   and was refused with it. The node's Mellanox network driver, which depends on `tls`,
   stayed loaded, so Accelerated Networking kept working; unloading `tls` instead would
   mean unloading that driver too, and slower networking.
+- **Reboots:** on AKS (node image 202612.02.0) and on k3s, the pod installed the block
+  again 25 to 28 seconds after boot, with no manual step. A pod that runs the proof of
+  concept when it starts was refused, as it started after the block in these runs; the
+  order is not guaranteed (see [Limits](#limits)). On AKS, the Azure VM agent's kTLS
+  attempts were refused, and its extensions kept reporting success.
+- **Removal:** the steps in [Remove](#remove), followed on AKS, removed the block, and
+  kTLS was allowed again.
 - **Rocky Linux 8.10 (kernel 4.18.0-553):** `bpf` is among its LSMs by default. The
   block, its replacement, logging and `unload` worked as on Ubuntu.
 - **NFS over TLS (Ubuntu 24.04, tlshd from ktls-utils 0.9):** without the exemption, the
