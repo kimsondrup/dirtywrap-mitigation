@@ -254,14 +254,26 @@ credentials, also when another process uses the ring.
 - **Removal:** the steps in [Remove](#remove), followed on AKS, removed the block, and
   kTLS was allowed again.
 - **arm64, Ubuntu 24.04 (kernel 6.8.0-155-generic, Hetzner CAX11), with the public
-  proof of concept:** root from an unprivileged user without the block, `Operation not
-  permitted` with it, on the host and in a pod. `TCP_ULP` was refused for root and an
-  unprivileged user, from 64-bit and 32-bit (Arm) programs and through io_uring. Before
-  `bpf` was enabled, the pod stayed NotReady and reported that it was not protected.
-  With the exemption on, host root and a privileged pod were let through, and the
-  others were refused.
+  proof of concept:** without the block, an unprivileged user overwrote the cached copy
+  of `/usr/bin/su`. That gave no root shell, as the code it writes is for x86-64, so `su`
+  crashed; code written for arm64 should get root the same way. With the
+  block, `Operation not permitted` on the host and in a pod, and `su` was unchanged.
+  `TCP_ULP` was refused for root and an unprivileged user, from 64-bit and 32-bit (Arm)
+  programs, and through io_uring (tried on the host only). Before `bpf` was enabled, the
+  pod stayed NotReady and reported that it was not protected. With the exemption on,
+  host root and a privileged pod were let through, and the others were refused.
 - **Rocky Linux 8.10 (kernel 4.18.0-553):** `bpf` is among its LSMs by default. The
   block, its replacement, logging and `unload` worked as on Ubuntu.
+- **Rocky Linux 9.9 (kernel 5.14.0-741.34.1.el9_9, SELinux enforcing), with the public
+  proof of concept:** `bpf` is among its LSMs by default. Root from an unprivileged user
+  without the block, `Operation not permitted` with it, on the host and in a pod.
+  `TCP_ULP` was refused for root and an unprivileged user, from 64-bit and 32-bit
+  programs, through the 32-bit `socketcall`, and through io_uring (turned on for the
+  test; RHEL 9 turns it off by default). On k3s with containerd, and with CRI-O, the
+  runtime OpenShift uses, the log named the pods, including one that held kTLS from
+  before the block, and SELinux logged no denials. A bonded interface kept working and
+  failing over, the block was back 31 seconds after a reboot, and the steps in
+  [Remove](#remove) worked.
 - **NFS over TLS (Ubuntu 24.04, tlshd from ktls-utils 0.9):** without the exemption, the
   mount failed with `access denied by server`, and `tlshd` was logged as refused. With
   it, the mount worked and the data checked out; the pod stayed Ready with NFS's kTLS
@@ -325,6 +337,13 @@ The Dockerfile pins the Rust toolchains, including the dated nightly that compil
 eBPF program, and checks bpf-linker's checksum. Without Docker: Rust stable and nightly
 (with `rust-src`), and [bpf-linker](https://github.com/aya-rs/bpf-linker#installation),
 then `cargo build --release`.
+
+## Credits
+
+Dirty Wrap was found by Kyle Zeng, Eddy Tsalolikhin and Juan Agustin Niccolini, and fixed by
+Juan Agustin Niccolini, who also wrote the public exploit: see the
+[advisory](https://www.openwall.com/lists/oss-security/2026/12/16/3) and the
+[write-up](https://agus.red/DirtyWrap).
 
 ## License
 
