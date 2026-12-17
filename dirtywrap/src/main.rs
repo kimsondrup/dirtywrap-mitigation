@@ -282,7 +282,7 @@ fn host_root_works(ebpf: &mut Ebpf) -> Result<bool> {
 fn no_effect<T>() -> Result<T> {
     remove_block()?;
     println!(
-        "RESULT: NOT protected: the block had no effect, so it was removed. \
+        "RESULT: NOT protected: the block had no effect, so it was not installed. \
          Is \"bpf\" listed in /sys/kernel/security/lsm?"
     );
     sleep_forever()
@@ -1033,7 +1033,9 @@ fn unload() -> Result<()> {
     if let Some(uid) = pod_uid() {
         fs::write(UNLOADED, uid).with_context(|| format!("writing {UNLOADED}"))?;
     }
-    remove_block()?;
+    if !remove_block()? {
+        println!("No block was installed in {PIN_DIR}");
+    }
     // The kernel detaches the program shortly after the last reference goes,
     // which on some kernels takes a moment.
     for _ in 0..50 {
@@ -1048,8 +1050,10 @@ fn unload() -> Result<()> {
     )
 }
 
-fn remove_block() -> Result<()> {
+/// Removes the pinned block, if any, and returns whether there was one.
+fn remove_block() -> Result<bool> {
     let _ = fs::remove_file(VERIFIED);
+    let existed = Path::new(PIN_DIR).exists();
     // The link first: removing its pin detaches the program.
     remove_if_exists(&pin("link"))?;
     match fs::remove_dir_all(PIN_DIR) {
@@ -1058,8 +1062,10 @@ fn remove_block() -> Result<()> {
         }
         _ => {}
     }
-    println!("Removed the block from {PIN_DIR}");
-    Ok(())
+    if existed {
+        println!("Removed the block from {PIN_DIR}");
+    }
+    Ok(existed)
 }
 
 #[cfg(test)]

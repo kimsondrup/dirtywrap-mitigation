@@ -99,7 +99,7 @@ spec:
         - operator: Exists
       containers:
         - name: block
-          image: ghcr.io/kimsondrup/dirtywrap-mitigation:0.2.0
+          image: ghcr.io/kimsondrup/dirtywrap-mitigation:0.2.1
           args: ["run"]
           env:
             - name: CGROUP_ROOT
