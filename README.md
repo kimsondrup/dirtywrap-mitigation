@@ -68,10 +68,14 @@ kubectl -n kube-system get pods -l app=dirtywrap-ebpf -o wide
 kubectl -n kube-system logs -l app=dirtywrap-ebpf --prefix --tail=-1
 ```
 
-A pod is Ready only when the block is active on its node, and no kTLS set up before
-the block is still in use there. Compare the DaemonSet's DESIRED and READY counts too
-(`kubectl -n kube-system get ds dirtywrap-ebpf`): a node whose pod was never created,
-for example because admission refused it, is not in the pod list.
+A pod is Ready only when the block is active on its node, and no kTLS set up before the
+block is still in use there. Before it reports the block as active, its loader checks on
+that node that the kernel refuses a test request. Compare the DaemonSet's DESIRED and
+READY counts too (`kubectl -n kube-system get ds dirtywrap-ebpf`): a node whose pod was
+never created, for example because admission refused it, is not in the pod list. To
+alert on nodes that are not protected, use the readiness metrics you already collect,
+such as kube-state-metrics' `kube_daemonset_status_number_ready` against
+`kube_daemonset_status_desired_number_scheduled`.
 
 Pods that are not Ready hold up updates of the DaemonSet, which replaces at most 10% of
 them at a time. If many nodes cannot run the block, such as a node pool without `bpf`
@@ -153,9 +157,14 @@ logs how many it missed.
 
 ## Remove
 
-Remove the block once every node runs a fixed kernel. Nothing is installed on the
-node's disk: the block lives in the kernel, pinned in `/sys/fs/bpf/dirtywrap`, so a
-reboot also clears it. Deleting the DaemonSet does not.
+Remove the block once every node runs a kernel that fixes this bug and the other kTLS
+bugs it also stops. One with a public exploit is
+[CVE-2026-23240](https://www.cve.org/CVERecord?id=CVE-2026-23240). Its record lists no
+fix for 6.1 or 6.6, and in December 2026 Canonical still listed it as unfixed for
+Ubuntu 24.04.
+
+Nothing is installed on the node's disk: the block lives in the kernel, pinned in
+`/sys/fs/bpf/dirtywrap`, so a reboot also clears it. Deleting the DaemonSet does not.
 
 1. Remove the block from every node, while the pods still exist:
 
@@ -282,6 +291,15 @@ credentials, also when another process uses the ring.
   `CAP_SYS_MODULE`, and unprivileged users were still refused, as was the proof of
   concept. On Rocky Linux 8, without NFS, host root was let through and the others were
   refused.
+- **[CVE-2026-23240](https://www.cve.org/CVERecord?id=CVE-2026-23240), another kTLS bug,
+  on Ubuntu 24.04 (kernel 6.8.0-155-generic), with the
+  [kernelCTF exploit](https://github.com/google/security-research/tree/master/pocs/linux/kernelctf/CVE-2026-23240_cos)
+  in its trigger mode:** without the block, it got through both kTLS calls and ran all
+  17,000 of its race attempts, with no visible crash, as its timing was tuned for
+  Google's COS kernel. With the block, `Operation not permitted` at its first kTLS call,
+  on the host and in a pod. Two other defenses stop this exploit before it reaches kTLS,
+  so the test bypassed both: Ubuntu's `kmod` package blocks the `algif_aead` module, and
+  containerd's default AppArmor profile refuses AF_ALG sockets in pods.
 
 ## Verify an image
 
